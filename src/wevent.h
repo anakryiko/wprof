@@ -190,17 +190,17 @@ struct wevent {
 			enum scx_dsq_insert_type scx_dsq_insert_type;
 		} scx_dsq;
 
-		/* CUDA activity events (from CUPTI) */
 		struct wevent_cuda_api { /* host-side CUDA API call */
 			u64 end_ts;
 			u32 task_id;
-			u32 corr_id;
+			u32 corr_id; /* CUPTI correlation ID; zero for BPF host API calls */
 			u32 cbid;
 			u32 ret_val;
-			u32 cuda_stack_id; /* comes from EV_CUDA_CALL (BPF-side) */
+			u32 cuda_stack_id; /* comes from EV_CUDA_CALL or BPF EV_CUDA_API */
 			u8 kind;
 		} cuda_api;
 
+		/* CUDA GPU activity events (from CUPTI) */
 		struct wevent_cuda_kernel {
 			u64 end_ts;
 			u32 name_stroff;

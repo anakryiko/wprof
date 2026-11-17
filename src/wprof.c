@@ -40,6 +40,7 @@
 #include "wprof.skel.h"
 
 #include "env.h"
+#include "cuda_bpf.h"
 #include "flightrec.h"
 #include "wprof_build_info.h"
 #include "protobuf.h"
@@ -86,6 +87,8 @@ const struct capture_feature capture_features[] = {
 	 offsetof(struct env, capture_scx), CFG_CAPTURE_SCX},
 	{"CUDA", "CUDA:", "capture_cuda", DEFAULT_CAPTURE_CUDA,
 	 offsetof(struct env, capture_cuda), CFG_CAPTURE_CUDA},
+	{"CUDA (BPF)", "CUDA (BPF):", "capture_cuda_bpf", DEFAULT_CAPTURE_CUDA_BPF,
+	 offsetof(struct env, capture_cuda_bpf), CFG_CAPTURE_CUDA_BPF},
 	{"Python stacks", "PyStacks:", "capture_pystacks", DEFAULT_CAPTURE_PYSTACKS,
 	 offsetof(struct env, capture_pystacks), CFG_CAPTURE_PYSTACKS},
 	{"Python function tracing", "PyTrace:", "capture_pytrace", DEFAULT_CAPTURE_PYTRACE,
@@ -963,6 +966,15 @@ static int setup_pmu_events(struct bpf_state *st, int num_cpus)
 	return 0;
 }
 
+static bool have_cuda_injectee(void)
+{
+	for (int i = 0; i < env.injectee_cnt; i++) {
+		if (env.injectees[i].detect_feats & INJ_FEAT_CUDA)
+			return true;
+	}
+	return false;
+}
+
 static int setup_bpf(struct bpf_state *st, struct worker_state *workers, int num_cpus, int workdir_fd)
 {
 	const char *online_cpus_file = "/sys/devices/system/cpu/online";
@@ -1048,6 +1060,21 @@ static int setup_bpf(struct bpf_state *st, struct worker_state *workers, int num
 		}
 	}
 
+	bool has_cuda_bpf = false;
+	if (env.cuda_bpf_pid_cnt > 0) {
+		err = cuda_bpf_prepare();
+		if (err < 0) {
+			eprintf("Failed to discover CUDA BPF targets: %d\n", err);
+			return err;
+		}
+		has_cuda_bpf = err > 0;
+	}
+	env.capture_cuda_bpf = has_cuda_bpf;
+	if (has_cuda_bpf) {
+		bpf_program__set_autoload(skel->progs.wprof_cuda_bpf_entry, true);
+		bpf_program__set_autoload(skel->progs.wprof_cuda_bpf_exit, true);
+	}
+
 	/*
 	 * task_states is the per-task state map. With task-local storage on it only
 	 * backs rare allocation-failure fallbacks (e.g. hard/soft-irq context) so it
@@ -1088,20 +1115,16 @@ static int setup_bpf(struct bpf_state *st, struct worker_state *workers, int num
 	}
 
 	/*
-	 * ST_CUDA (e.g. pulled in by -Sall) needs an actual CUDA-using injectee to
-	 * capture from; if none was detected, drop it so nothing downstream attaches
+	 * ST_CUDA (e.g. pulled in by -Sall) needs a CUDA injectee or dedicated API
+	 * probes to capture from; otherwise drop it so nothing downstream attaches
 	 * CUDA USDTs or reports CUDA.
 	 */
-	bool have_cuda_injectee = false;
-	for (int i = 0; i < env.injectee_cnt; i++) {
-		if (env.injectees[i].detect_feats & INJ_FEAT_CUDA)
-			have_cuda_injectee = true;
-	}
-	if (!have_cuda_injectee) {
+	bool has_cuda_injectee = have_cuda_injectee();
+	if (!has_cuda_injectee && !has_cuda_bpf) {
 		env.requested_stack_traces &= ~ST_CUDA;
 		env.capture_cuda = false;
 	}
-	if (env.requested_stack_traces & ST_CUDA)
+	if (has_cuda_injectee && (env.requested_stack_traces & ST_CUDA))
 		bpf_program__set_autoload(skel->progs.wprof_cuda_call, true);
 
 	/*
@@ -1612,6 +1635,10 @@ static int attach_bpf(struct bpf_state *st, struct worker_state *workers, int nu
 		}
 	}
 
+	err = cuda_bpf_attach(st);
+	if (err)
+		return err;
+
 	/* spin up and ready ringbuf consumer threads */
 	st->rb_threads = calloc(env.ringbuf_cnt, sizeof(*st->rb_threads));
 
@@ -1767,6 +1794,7 @@ static void cleanup_bpf(struct bpf_state *st)
 	if (env.replay)
 		return;
 
+	cuda_bpf_cleanup();
 	wprof_bpf__destroy(st->skel);
 	st->skel = NULL;
 
@@ -1924,7 +1952,7 @@ static int do_activate(struct bpf_state *bpf)
 			return err;
 		}
 
-		if (env.requested_stack_traces & ST_CUDA) {
+		if (have_cuda_injectee() && (env.requested_stack_traces & ST_CUDA)) {
 			wprintf("Attaching CUDA USDTs...\n");
 			err = injmgr_attach_usdts(bpf, bpf->skel->progs.wprof_cuda_call);
 			if (err) {
@@ -2300,6 +2328,13 @@ int main(int argc, char **argv)
 				goto cleanup;
 			}
 		}
+	}
+
+	if ((env.cuda_pid_cnt > 0 || env.cuda_discovery != CUDA_DISCOVER_NONE) &&
+	    env.cuda_bpf_pid_cnt > 0) {
+		eprintf("Pick one CUDA tracing method: -f cuda or -f cuda-bpf!\n");
+		err = -EINVAL;
+		goto cleanup;
 	}
 
 	if (env.flightrec && env.duration_ns) {
@@ -3369,11 +3404,13 @@ int main(int argc, char **argv)
 			cuda_rec_cnt += inj->ctx->cupti_rec_cnt;
 	}
 
-	if (cuda_rec_cnt == 0) {
-		/* don't claim CUDA capture if no CUDA records were collected (e.g. CUPTI busy) */
+	/*
+	 * Successful injection can yield no CUPTI records, for example if CUPTI is busy.
+	 * ST_CUDA is shared by CUPTI and CUDA BPF.
+	 */
+	env.capture_cuda = cuda_rec_cnt > 0;
+	if (env.capture_cuda == FALSE && env.capture_cuda_bpf == FALSE)
 		env.requested_stack_traces &= ~ST_CUDA;
-		env.capture_cuda = false;
-	}
 
 	if (!any_python) {
 		env.capture_pytrace = false;
