@@ -4608,7 +4608,8 @@ static void emit_cuda_api(struct worker_state *w, const struct wevent *e)
 	emit_slice_begin(track_uuid, clamp_ts(e->ts), iid_str(name_iid, name), IID_CAT_CUDA_API) {
 		emit_callstack(w, stack_id);
 
-		emit_flow_id2(FLOW_CUDA, task.pid, e->cuda_api.corr_id);
+		if (e->cuda_api.corr_id != 0)
+			emit_flow_id2(FLOW_CUDA, task.pid, e->cuda_api.corr_id);
 	}
 
 	emit_slice_end(track_uuid, clamp_ts(e->cuda_api.end_ts), iid_str(name_iid, name), IID_CAT_CUDA_API);
@@ -4619,7 +4620,8 @@ static void emit_cuda_api(struct worker_state *w, const struct wevent *e)
 	if (py && py->exists) {
 		emit_slice_begin(py->track_id, clamp_ts(e->ts), iid_str(name_iid, name), IID_CAT_CUDA_API) {
 			emit_callstack(w, stack_id);
-			emit_flow_id2(FLOW_CUDA, task.pid, e->cuda_api.corr_id);
+			if (e->cuda_api.corr_id != 0)
+				emit_flow_id2(FLOW_CUDA, task.pid, e->cuda_api.corr_id);
 		}
 		emit_slice_end(py->track_id, clamp_ts(e->cuda_api.end_ts), iid_str(name_iid, name), IID_CAT_CUDA_API);
 	}
@@ -4654,7 +4656,8 @@ static void emit_cuda_api_json(struct worker_state *w, const struct wevent *e)
 
 static int process_cuda_api(struct worker_state *w, const struct wevent *e)
 {
-	if (!env.capture_cuda)
+	enum tristate capture = e->cuda_api.corr_id == 0 ? env.capture_cuda_bpf : env.capture_cuda;
+	if (capture != TRUE)
 		return 0;
 
 	struct wprof_task task = wevent_resolve_task(w->dump_hdr, e->task_id);
@@ -4668,9 +4671,11 @@ static int process_cuda_api(struct worker_state *w, const struct wevent *e)
 	if (task.tid == 0)
 		return 0;
 
-	/* remember host-side API call timestamp */
-	struct cuda_corr_info *ci = cuda_corr_get(task.pid, e->cuda_api.corr_id);
-	ci->api_ts = e->ts;
+	if (e->cuda_api.corr_id != 0) {
+		/* remember host-side API call timestamp */
+		struct cuda_corr_info *ci = cuda_corr_get(task.pid, e->cuda_api.corr_id);
+		ci->api_ts = e->ts;
+	}
 
 	if (env.json_path)
 		emit_cuda_api_json(w, e);
@@ -5910,7 +5915,7 @@ int emit_trace(struct worker_state *w)
 		emit_track_descr_explicit(TRACK_UUID_SESSION, 0, " SESSION", TKS_SESSION);
 		if (env.capture_requests)
 			emit_track_descr(TRACK_UUID_REQUESTS, TRACK_UUID_SESSION, "REQUESTS", TKS_REQUESTS);
-		if (env.capture_cuda)
+		if (env.capture_cuda == TRUE || env.capture_cuda_bpf == TRUE)
 			emit_track_descr_explicit(TRACK_UUID_CUDA, TRACK_UUID_SESSION, "CUDA", TKS_CUDA);
 
 		if (env.requested_stack_traces) {
