@@ -33,6 +33,8 @@ struct bpf_state {
 	int num_online_cpus;
 };
 
+extern int add_link(struct bpf_state *st, struct bpf_link *link);
+
 struct uprobe_binary;
 
 int attach_usdt_probe(struct bpf_state *st, struct bpf_program *prog,
