@@ -211,6 +211,7 @@ struct env {
 	enum req_pmu_layer req_pmu_layer;	/* which request layer PMU counters are charged to */
 	enum tristate capture_scx;
 	enum tristate capture_cuda;
+	enum tristate capture_cuda_bpf;
 	enum tristate capture_pystacks;
 	enum tristate capture_pytrace;
 	enum tristate capture_pytorch;
@@ -311,6 +312,8 @@ struct env {
 	int *cuda_pids;
 	int cuda_pid_cnt;
 	enum cuda_discover_strategy cuda_discovery;
+	int *cuda_bpf_pids;
+	int cuda_bpf_pid_cnt;
 
 	/* EXPERIMENTAL (Python stacks) */
 	int *pystacks_pids;

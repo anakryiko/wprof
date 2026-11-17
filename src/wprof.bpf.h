@@ -30,6 +30,10 @@ struct task_state {
 	char wq_name[WORKER_DESC_LEN];
 	/* start counters for current duration event */
 	struct perf_counters ctrs;
+	u64 cuda_bpf_ts;
+	u32 cuda_bpf_cbid;
+	u32 cuda_bpf_kind;
+	u32 cuda_bpf_depth;
 	/* SCX-related fields, used by scx.bpf.c */
 	struct wprof_scx_dsq scx_dsq;
 };

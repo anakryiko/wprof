@@ -40,6 +40,7 @@
 #include "wprof.skel.h"
 
 #include "env.h"
+#include "cuda_bpf.h"
 #include "flightrec.h"
 #include "wprof_build_info.h"
 #include "protobuf.h"
@@ -394,7 +395,12 @@ static int handle_rb_event(void *ctx, void *data, size_t size)
 	if (exiting)
 		return -EINTR;
 
-	if (env.sess_end_ts && ts_after_or_at(e->ts, env.sess_end_ts)) {
+	/*
+	 * EV_CUDA_API uses entry time in ts to match -f cuda's CUPTI records.
+	 * BPF emits it on return, so use end_ts for the stop cutoff and chunk bounds.
+	 */
+	u64 end_ts = e->kind == EV_CUDA_API ? e->cuda_api.end_ts : e->ts;
+	if (env.sess_end_ts && ts_after_or_at(end_ts, env.sess_end_ts)) {
 		w->rb_ignored_cnt++;
 		w->rb_ignored_sz += size;
 		return 0;
@@ -412,7 +418,7 @@ static int handle_rb_event(void *ctx, void *data, size_t size)
 
 	w->cur_chunk->byte_sz += size;
 	w->cur_chunk->event_cnt++;
-	w->cur_chunk->end_ts = ts_max(w->cur_chunk->end_ts, e->ts);
+	w->cur_chunk->end_ts = ts_max(w->cur_chunk->end_ts, end_ts);
 
 	if (!env.flightrec || w->cur_chunk->byte_sz < env.fr_chunk_size)
 		return 0;
@@ -952,6 +958,15 @@ static int setup_pmu_events(struct bpf_state *st, int num_cpus)
 	return 0;
 }
 
+static bool have_cuda_injectee(void)
+{
+	for (int i = 0; i < env.injectee_cnt; i++) {
+		if (env.injectees[i].detect_feats & INJ_FEAT_CUDA)
+			return true;
+	}
+	return false;
+}
+
 static int setup_bpf(struct bpf_state *st, struct worker_state *workers, int num_cpus, int workdir_fd)
 {
 	const char *online_cpus_file = "/sys/devices/system/cpu/online";
@@ -1037,6 +1052,21 @@ static int setup_bpf(struct bpf_state *st, struct worker_state *workers, int num
 		}
 	}
 
+	bool has_cuda_bpf = false;
+	if (env.cuda_bpf_pid_cnt > 0) {
+		err = cuda_bpf_prepare();
+		if (err < 0) {
+			eprintf("Failed to discover CUDA BPF targets: %d\n", err);
+			return err;
+		}
+		has_cuda_bpf = err > 0;
+	}
+	env.capture_cuda_bpf = has_cuda_bpf;
+	if (has_cuda_bpf) {
+		bpf_program__set_autoload(skel->progs.wprof_cuda_bpf_entry, true);
+		bpf_program__set_autoload(skel->progs.wprof_cuda_bpf_exit, true);
+	}
+
 	/*
 	 * task_states is the per-task state map. With task-local storage on it only
 	 * backs rare allocation-failure fallbacks (e.g. hard/soft-irq context) so it
@@ -1077,20 +1107,16 @@ static int setup_bpf(struct bpf_state *st, struct worker_state *workers, int num
 	}
 
 	/*
-	 * ST_CUDA (e.g. pulled in by -Sall) needs an actual CUDA-using injectee to
-	 * capture from; if none was detected, drop it so nothing downstream attaches
+	 * ST_CUDA (e.g. pulled in by -Sall) needs a CUDA injectee or dedicated API
+	 * probes to capture from; otherwise drop it so nothing downstream attaches
 	 * CUDA USDTs or reports CUDA.
 	 */
-	bool have_cuda_injectee = false;
-	for (int i = 0; i < env.injectee_cnt; i++) {
-		if (env.injectees[i].detect_feats & INJ_FEAT_CUDA)
-			have_cuda_injectee = true;
-	}
-	if (!have_cuda_injectee) {
+	bool has_cuda_injectee = have_cuda_injectee();
+	if (!has_cuda_injectee && !has_cuda_bpf) {
 		env.requested_stack_traces &= ~ST_CUDA;
 		env.capture_cuda = false;
 	}
-	if (env.requested_stack_traces & ST_CUDA)
+	if (has_cuda_injectee && (env.requested_stack_traces & ST_CUDA))
 		bpf_program__set_autoload(skel->progs.wprof_cuda_call, true);
 
 	/*
@@ -1601,6 +1627,10 @@ static int attach_bpf(struct bpf_state *st, struct worker_state *workers, int nu
 		}
 	}
 
+	err = cuda_bpf_attach(st);
+	if (err)
+		return err;
+
 	/* spin up and ready ringbuf consumer threads */
 	st->rb_threads = calloc(env.ringbuf_cnt, sizeof(*st->rb_threads));
 
@@ -1756,6 +1786,7 @@ static void cleanup_bpf(struct bpf_state *st)
 	if (env.replay)
 		return;
 
+	cuda_bpf_cleanup();
 	wprof_bpf__destroy(st->skel);
 	st->skel = NULL;
 
@@ -1913,7 +1944,7 @@ static int do_activate(struct bpf_state *bpf)
 			return err;
 		}
 
-		if (env.requested_stack_traces & ST_CUDA) {
+		if (have_cuda_injectee() && (env.requested_stack_traces & ST_CUDA)) {
 			wprintf("Attaching CUDA USDTs...\n");
 			err = injmgr_attach_usdts(bpf, bpf->skel->progs.wprof_cuda_call);
 			if (err) {
@@ -2238,6 +2269,13 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if ((env.cuda_pid_cnt > 0 || env.cuda_discovery != CUDA_DISCOVER_NONE) &&
+	    env.cuda_bpf_pid_cnt > 0) {
+		eprintf("Pick one CUDA tracing method: -f cuda or -f cuda-bpf!\n");
+		err = -EINVAL;
+		goto cleanup;
+	}
+
 	if (env.flightrec && env.duration_ns) {
 		eprintf("--flight-record (-F) is mutually exclusive with --dur (-d)!\n");
 		err = -EINVAL;
@@ -2354,6 +2392,9 @@ int main(int argc, char **argv)
 			if (*flag == UNSET)
 				*flag = cfg_has_feat(cfg->capture_features, f);
 		}
+
+		if (env.capture_cuda_bpf == UNSET)
+			env.capture_cuda_bpf = (cfg->capture_features & CFG_CAPTURE_CUDA) != 0;
 
 		/* handle all the ways to specify time range */
 		if (env.duration_ns != 0 && (env.replay_start_offset_ns != 0 || env.replay_end_offset_ns != 0)) {
@@ -2574,7 +2615,8 @@ int main(int argc, char **argv)
 			enum tristate *flag = (void *)&env + f->env_flag_off;
 			bool cfg_flag = cfg_has_feat(cfg->capture_features, f);
 
-			if (*flag == TRUE && !cfg_flag) {
+			bool requested = *flag == TRUE || (f->cfg_bit == CFG_CAPTURE_CUDA && env.capture_cuda_bpf == TRUE);
+			if (requested && !cfg_flag) {
 				eprintf("replay: %s requested, but not recorded in data dump!\n", f->name);
 				err = -EINVAL;
 				goto cleanup;
@@ -3306,11 +3348,13 @@ int main(int argc, char **argv)
 			cuda_rec_cnt += inj->ctx->cupti_rec_cnt;
 	}
 
-	if (cuda_rec_cnt == 0) {
-		/* don't claim CUDA capture if no CUDA records were collected (e.g. CUPTI busy) */
+	/*
+	 * Successful injection can yield no CUPTI records, for example if CUPTI is busy.
+	 * ST_CUDA is shared by CUPTI and CUDA BPF.
+	 */
+	env.capture_cuda = cuda_rec_cnt > 0;
+	if (env.capture_cuda == FALSE && env.capture_cuda_bpf == FALSE)
 		env.requested_stack_traces &= ~ST_CUDA;
-		env.capture_cuda = false;
-	}
 
 	if (!any_python) {
 		env.capture_pytrace = false;
@@ -3465,6 +3509,7 @@ cleanup:
 		injmgr_teardown();
 	cleanup_workers(workers, worker_cnt);
 	cleanup_bpf(&bpf_state);
+	free(env.cuda_bpf_pids);
 	if (workdir_fd >= 0)
 		close(workdir_fd);
 	if (!env.keep_workdir && workdir_name[0])

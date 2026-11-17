@@ -321,3 +321,26 @@ ride along as annotations. In JSON (`-J`) the rows are `"t":"pmu_event"` with
 - **The spec is recorded.** The `-Spmu=…` string and the resolved event/rate are
   saved into `wprof.data` and shown by `wprof -R -I` (as `--stacks pmu=…` under
   `Stack traces:`), so a capture is self-describing.
+
+### CUDA host API tracing
+
+`-f cuda-bpf=PID` uses BPF uprobes to trace selected CUDA runtime and
+driver API calls: launch, memory and synchronization. Nested API calls
+are skipped. `-Scuda` adds user stacks. Use `-f no-cuda-bpf` to disable
+the BPF collector or hide its calls in replay. `-f no-cuda` does the same
+for CUPTI. Pass both flags to hide all CUDA events.
+
+```shell
+$ sudo ./wprof -f cuda-bpf=PID -Scuda -d1000 -T cuda.pb
+```
+
+| Option | Processes to trace |
+|---|---|
+| `-f cuda-bpf=PID` | One PID. Repeat for multiple PIDs. |
+
+- CUDA API symbols must be in `.dynsym` or `.symtab`.
+  Statically linked CUDA runtime APIs are supported. Inlined calls are not traced.
+- Initialize CUDA before attaching. Libraries loaded later are not traced.
+- Discovery must prepare every explicit PID. Any probe attach failure aborts the capture.
+- `-f cuda-bpf=PID` and `-f cuda` are mutually exclusive.
+- Requires `uprobe.multi` with PID filtering for all threads. Tested on Linux 6.16.
