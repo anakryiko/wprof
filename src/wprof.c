@@ -128,7 +128,8 @@ const int emit_feature_cnt = ARRAY_SIZE(emit_features);
 /*
  * Render an extra param as the CLI option that produced it. -e options carry
  * their on/off value in the union; everything else carries an optional string
- * argument in stroff.
+ * argument in stroff. Captured data that no CLI option produced (e.g.
+ * WEXTRA_CUDA_DEVICE) renders as NULL; callers skip those kinds.
  */
 const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra_param *e)
 {
@@ -159,6 +160,7 @@ const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra
 	case WEXTRA_EMIT_REQ_EMBED:		return e->value ? "-e req-embed" : "-e no-req-embed";
 	case WEXTRA_EMIT_EMBED_STACKS:		return e->value ? "-e embed-stacks" : "-e no-embed-stacks";
 	case WEXTRA_EMIT_PY_COMBINE:		return e->value ? "-e py-combine" : "-e no-py-combine";
+	case WEXTRA_CUDA_DEVICE:		return NULL;
 	case WEXTRA_PREPARE_SPEC:		return sfmt("--prepare %s", wevent_str(hdr, e->stroff));
 	case WEXTRA_ACTIVATE_SPEC:		return sfmt("--activate %s", wevent_str(hdr, e->stroff));
 	case WEXTRA_STOP_SPEC:			return sfmt("--stop %s", wevent_str(hdr, e->stroff));
@@ -2184,6 +2186,59 @@ static int on_activate_trigger(struct bpf_state *bpf)
 	return 0;
 }
 
+static int cuda_dev_cmp(const void *a, const void *b)
+{
+	const struct wcuda_device *x = a, *y = b;
+
+	if (x->pid != y->pid)
+		return x->pid < y->pid ? -1 : 1;
+	return x->id - y->id;
+}
+
+static void print_cuda_devices(struct wprof_data_hdr *hdr)
+{
+	const double KB = 1024.0, MB = 1024.0 * 1024.0, GB = 1024.0 * 1024.0 * 1024.0;
+	struct wcuda_device *devs = NULL;
+	int cnt = 0;
+
+	for (u64 i = 0; i < hdr->extra_cnt; i++) {
+		const struct wprof_extra_param *e = wevent_extra_param(hdr, i);
+
+		if (e->kind != WEXTRA_CUDA_DEVICE)
+			continue;
+		devs = realloc(devs, (cnt + 1) * sizeof(*devs));
+		devs[cnt++] = wevent_cuda_device(hdr, e->bloboff);
+	}
+	if (cnt == 0)
+		return;
+	qsort(devs, cnt, sizeof(*devs), cuda_dev_cmp);
+
+	wprintf("CUDA devices:\n");
+	for (int i = 0; i < cnt; i++) {
+		const struct wcuda_device *d = &devs[i];
+
+		if (i == 0 || d->pid != devs[i - 1].pid)
+			wprintf("    PID %u (%s):\n", d->pid, wevent_str(hdr, d->pcomm_stroff));
+		if (d->name_stroff == 0) {
+			wprintf("        GPU #%u: no device info\n", d->id);
+			continue;
+		}
+		wprintf("        GPU #%u: %s, UUID %s, PCI %s\n",
+			d->id, wevent_str(hdr, d->name_stroff), uuid_str(d->uuid), cuda_pci_bus_id_str(d));
+		wprintf("            compute %u.%u, %u SMs, warp %u, %.2lfGB memory, %gMB L2, driver %u, CUPTI %u\n",
+			d->compute_major, d->compute_minor, d->num_sms, d->warp_size, d->total_mem / GB,
+			d->l2_cache_size / MB, d->driver_version, d->cupti_version);
+		wprintf("            per SM: %u threads, %u blocks, %u regs, %gKB smem\n",
+			d->max_threads_per_sm, d->max_blocks_per_sm, d->regs_per_sm, d->smem_per_sm / KB);
+		wprintf("            per block: %u threads, %u regs, %gKB smem (%gKB opt-in, %gKB reserved)\n",
+			d->max_threads_per_block, d->regs_per_block, d->smem_per_block / KB,
+			d->smem_per_block_optin / KB, d->reserved_smem_per_block / KB);
+		wprintf("            clocks: %uMHz SM, %uMHz memory, %u-bit memory bus\n",
+			d->clock_rate_khz / 1000, d->mem_clock_rate_khz / 1000, d->mem_bus_width);
+	}
+	free(devs);
+}
+
 int main(int argc, char **argv)
 {
 	struct bpf_state bpf_state = {};
@@ -2462,7 +2517,8 @@ int main(int argc, char **argv)
 					struct wprof_extra_param *e = wevent_extra_param(dump_hdr, i);
 					if (e->kind == WEXTRA_METADATA) {
 						has_metadata = true;
-					} else if (e->kind == WEXTRA_STATS || e->kind == WEXTRA_STACK_CAPTURE) {
+					} else if (e->kind == WEXTRA_STATS || e->kind == WEXTRA_STACK_CAPTURE ||
+						   e->kind == WEXTRA_CUDA_DEVICE) {
 						/* excluded from extras printing */
 					} else {
 						has_extras = true;
@@ -2493,12 +2549,14 @@ int main(int argc, char **argv)
 					for (u64 i = 0; i < dump_hdr->extra_cnt; i++) {
 						struct wprof_extra_param *e = wevent_extra_param(dump_hdr, i);
 						if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS ||
-						    e->kind == WEXTRA_STACK_CAPTURE)
+						    e->kind == WEXTRA_STACK_CAPTURE || e->kind == WEXTRA_CUDA_DEVICE)
 							continue;
 						wprintf("    %s\n", extra_param_str(dump_hdr, e));
 					}
 				}
 			}
+
+			print_cuda_devices(dump_hdr);
 
 			u64 kind_cnt[__EV_KIND_MAX] = {};
 			u64 kind_sz[__EV_KIND_MAX] = {};
@@ -2722,6 +2780,7 @@ int main(int argc, char **argv)
 			case WEXTRA_STOP_SPEC:
 			case WEXTRA_FR_SPEC:
 			case WEXTRA_STACK_CAPTURE:
+			case WEXTRA_CUDA_DEVICE:
 				/* capture-time only; informational at replay (see cmdline reconstruction) */
 				break;
 			default:

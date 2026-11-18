@@ -39,6 +39,7 @@ struct persist_state {
 	struct hashmap *thread_states;	/* host TID -> per-thread persist state (task_id + cuda corr/stack) */
 	struct hashmap *rf_tasks;	/* (host_pid, RecordFunction thread id) -> task_id */
 	struct hashmap *rf_fwds;	/* (task_id, seq_nr) -> offset of the latest forward op */
+	struct hashmap *cuda_gpus;	/* (host_pid, CUDA device id) -> struct wcuda_device, for used GPUs */
 	u64 *rf_link_offs;		/* linked forward ops, to be flagged once written out */
 	int rf_link_cnt, rf_link_cap;
 };
@@ -54,7 +55,8 @@ int persist_add_pmu_def(struct persist_state *ps, const struct pmu_event *ev);
 void persist_task_infos(struct persist_state *ps, const struct wprof_event *e);
 int persist_bpf_event(struct persist_state *ps, const struct wprof_event *e, struct wevent *dst);
 int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, struct wevent *dst,
-		       int host_pid, const char *proc_name, const char *cuda_strs);
+		       int host_pid, const char *proc_name,
+		       const struct wcuda_data_hdr *cuda_hdr, const char *cuda_strs);
 int persist_pytrace_event(struct persist_state *ps, const struct wpytrace_event *e, struct wevent *dst,
 			 int host_pid, int ns_pid, const char *proc_name,
 			 const struct wpytrace_code_entry *code_map, u64 code_map_cnt,

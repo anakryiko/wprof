@@ -176,6 +176,7 @@ enum pb_static_iid {
 		IID_CAT_CUDA_MEMSET, 				/* CUDA_MEMSET */
 		IID_CAT_CUDA_SYNC,				/* CUDA_SYNC */
 		IID_CAT_CUDA_OVERHEAD,				/* CUDA_OVERHEAD */
+		IID_CAT_CUDA_DEVICE,				/* CUDA_DEVICE */
 		IID_CAT_SCX_DSQ,				/* SCX_DSQ */
 		IID_CAT_PYTRACE,				/* PYTRACE */
 		IID_CAT_PYTORCH,				/* PYTORCH */
@@ -395,7 +396,7 @@ struct pb_ann {
 	struct pb_ann_val val;
 };
 
-#define MAX_ANN_CNT 16
+#define MAX_ANN_CNT 64
 struct pb_anns {
 	int cnt;
 	struct pb_ann anns[MAX_ANN_CNT];

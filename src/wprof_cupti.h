@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause) */
 /* Copyright (c) 2025 Meta Platforms, Inc. */
 /*
- * Minimal CUPTI type definitions for wprof.
+ * Minimal CUPTI and CUDA driver type definitions for wprof.
  *
- * This header provides just enough CUPTI type definitions for wprof to work
- * without depending on the full NVIDIA CUDA/CUPTI SDK headers. All types and
- * struct layouts are designed to be binary-compatible with the actual CUPTI
- * library (libcupti.so).
+ * This header provides just enough CUPTI and CUDA driver type definitions for
+ * wprof to work without depending on the full NVIDIA CUDA/CUPTI SDK headers.
+ * All types and struct layouts are designed to be binary-compatible with the
+ * actual CUPTI and CUDA driver libraries (libcupti.so, libcuda.so).
  */
 #ifndef __WPROF_CUPTI_H__
 #define __WPROF_CUPTI_H__
@@ -21,6 +21,32 @@ struct CUptx_st;
 struct CUpti_Subscriber_st;
 typedef struct CUctx_st *CUcontext;
 typedef struct CUpti_Subscriber_st *CUpti_SubscriberHandle;
+
+typedef int CUdevice;
+typedef int CUresult;
+
+typedef enum {
+	CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK                = 1,
+	CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK          = 8,
+	CU_DEVICE_ATTRIBUTE_WARP_SIZE                            = 10,
+	CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK              = 12,
+	CU_DEVICE_ATTRIBUTE_CLOCK_RATE                           = 13,
+	CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT                 = 16,
+	CU_DEVICE_ATTRIBUTE_PCI_BUS_ID                           = 33,
+	CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID                        = 34,
+	CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE                    = 36,
+	CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH              = 37,
+	CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE                        = 38,
+	CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR       = 39,
+	CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID                        = 50,
+	CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR             = 75,
+	CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR             = 76,
+	CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 81,
+	CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR     = 82,
+	CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN    = 97,
+	CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR        = 106,
+	CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK     = 111,
+} CUdevice_attribute;
 
 typedef enum {
 	CUPTI_SUCCESS                                   = 0,
