@@ -335,13 +335,10 @@ by default and rejects requests for a collector absent from the dump.
 $ sudo ./wprof -f cuda-bpf=PID -Scuda -d1000 -T cuda.pb
 ```
 
-| Option | Processes to trace |
-|---|---|
-| `-f cuda-bpf=PID` | One PID. Repeat for multiple PIDs. |
+| Option                                | Processes to trace                 |
+| ------------------------------------- | ---------------------------------- |
+| `-f cuda-bpf=PID`                     | One PID. Repeat for multiple PIDs. |
+| `-f cuda-bpf` or `-f cuda-bpf=nv-smi` | PIDs listed by `nvidia-smi`.       |
+| `-f cuda-bpf=all`                     | Discover processes using CUDA.     |
 
-- CUDA API symbols must be in `.dynsym` or `.symtab`.
-  Statically linked CUDA runtime APIs are supported. Inlined calls are not traced.
-- Initialize CUDA before attaching. Libraries loaded later are not traced.
-- Discovery must prepare every explicit PID. Any probe attach failure aborts the capture.
-- `-f cuda-bpf=PID` and `-f cuda` are mutually exclusive.
-- Requires `uprobe.multi` with PID filtering for all threads. Tested on Linux 6.16.
+- `-f cuda-bpf` and `-f cuda` are mutually exclusive.
