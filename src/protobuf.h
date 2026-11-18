@@ -330,6 +330,15 @@ enum pb_static_iid {
 		IID_ANNK_CUDA_CHANNEL_ID,			/* channel_id */
 		IID_ANNK_CUDA_CHANNEL_TYPE,			/* channel_type */
 		IID_ANNK_CUDA_CLUSTER,				/* cluster */
+		IID_ANNK_CUDA_BLOCKS_PER_SM,			/* blocks_per_sm */
+		IID_ANNK_CUDA_WARPS_PER_SM,			/* warps_per_sm */
+		IID_ANNK_CUDA_OCCUPANCY_PCT,			/* occupancy_pct */
+		IID_ANNK_CUDA_OCC_ACTIVE_BLOCKS, 	/* occ_active_blocks */
+		IID_ANNK_CUDA_OCC_LIMITERS,			/* occ_limiters */
+		IID_ANNK_CUDA_OCC_LIMIT_WARPS,			/* occ_limit_warps */
+		IID_ANNK_CUDA_OCC_LIMIT_REGS,			/* occ_limit_regs */
+		IID_ANNK_CUDA_OCC_LIMIT_SMEM,			/* occ_limit_smem */
+		IID_ANNK_CUDA_OCC_LIMIT_BLOCKS, 	/* occ_limit_blocks */
 		IID_ANNK_PYTRACE_FILE,				/* file */
 		IID_ANNK_PYTRACE_LINENO,			/* lineno */
 		IID_ANNK_SAMPLE_PERIOD,				/* sample_period */

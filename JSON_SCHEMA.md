@@ -750,6 +750,26 @@ data captured by older wprof versions):
 `graph_id`, `graph_node_id`, `channel_*`, `shmem_limit` and `cluster` need
 CUPTI from CUDA 12.0 or newer, otherwise they are 0/`"unknown"`/`"default"`.
 
+`occupancy` object, present unless `-e no-cuda-occupancy`, if the launch
+attributes and the device properties (see `cuda_devices` in the header) are
+known. It is theoretical occupancy, computed like CUDA's occupancy calculator
+(and Kineto); unlike Kineto, kernels that opted into more than the default
+per-block shared memory are accounted for, instead of reporting 0:
+
+| Field                  | Type   | Description                                                           |
+|------------------------|--------|-----------------------------------------------------------------------|
+| `blocks_per_sm`        | float  | Launched blocks per SM (grid size / SM count)                         |
+| `warps_per_sm`         | float  | Launched warps per SM                                                 |
+| `occupancy`            | float  | Est. achieved occupancy, 0..1: min(`active_blocks`, `blocks_per_sm`) × block size / max threads per SM |
+| `active_blocks`        | int    | Max resident blocks per SM: min of the `block_limit_*` values         |
+| `limiters`             | string | Limits equal to `active_blocks`, `\|`-separated: `warps`, `regs`, `smem`, `blocks` |
+| `block_limit_warps`    | int    | Max resident blocks per SM due to warp slots                          |
+| `block_limit_regs`     | int    | ... due to registers (2147483647: unlimited)                          |
+| `block_limit_smem`     | int    | ... due to shared memory, given `smem_carveout` (2147483647: unlimited) |
+| `block_limit_blocks`   | int    | ... due to the hardware block limit                                   |
+| `alloc_regs_per_block` | int    | Registers allocated per block                                         |
+| `alloc_smem_per_block` | int    | Shared memory allocated per block, including driver-reserved, bytes   |
+
 ```json
 {
   "ts": 1.000250000,
@@ -772,7 +792,10 @@ CUPTI from CUDA 12.0 or newer, otherwise they are 0/`"unknown"`/`"default"`.
   "graph_id": 0,
   "graph_node_id": 0,
   "channel_id": 3,
-  "channel_type": "compute"
+  "channel_type": "compute",
+  "occupancy": {"blocks_per_sm": 1.939, "warps_per_sm": 7.758, "occupancy": 0.1212, "active_blocks": 16,
+                "limiters": "warps|regs", "block_limit_warps": 16, "block_limit_regs": 16, "block_limit_smem": 32,
+                "block_limit_blocks": 32, "alloc_regs_per_block": 4096, "alloc_smem_per_block": 1024}
 }
 ```
 

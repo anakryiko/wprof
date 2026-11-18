@@ -19,6 +19,7 @@
 #include "wevent.h"
 #include "stacktrace.h"
 #include "cuda_data.h"
+#include "cuda_occ.h"
 #include "demangle.h"
 #include "requests.h"
 #include "utrace_cfg.h"
@@ -4317,6 +4318,25 @@ static void emit_cuda_kernel_attrs(const struct wevent_cuda_kernel *cu)
 		emit_kv_fmt(__pb_str(IID_ANNK_CUDA_CLUSTER), "%ux%ux%u", cu->cluster_x, cu->cluster_y, cu->cluster_z);
 }
 
+static void emit_cuda_kernel_occupancy(int pid, const struct wevent_cuda_kernel *cu)
+{
+	const struct cuda_dev_info *info = cuda_dev_find(pid, cu->device_id);
+	struct cuda_occ occ;
+
+	if (!info || cuda_occ_calc(&info->dev, cu, &occ))
+		return;
+
+	emit_kv_float(IID_ANNK_CUDA_BLOCKS_PER_SM, "%.3lf", occ.blocks_per_sm);
+	emit_kv_float(IID_ANNK_CUDA_WARPS_PER_SM, "%.3lf", occ.warps_per_sm);
+	emit_kv_float(IID_ANNK_CUDA_OCCUPANCY_PCT, "%.1lf", occ.occupancy * 100.0);
+	emit_kv_int(IID_ANNK_CUDA_OCC_ACTIVE_BLOCKS, occ.active_blocks);
+	emit_kv_str(IID_ANNK_CUDA_OCC_LIMITERS, cuda_occ_limiters_str(occ.limiters));
+	emit_kv_int(IID_ANNK_CUDA_OCC_LIMIT_WARPS, occ.block_limit_warps);
+	emit_kv_int(IID_ANNK_CUDA_OCC_LIMIT_REGS, occ.block_limit_regs);
+	emit_kv_int(IID_ANNK_CUDA_OCC_LIMIT_SMEM, occ.block_limit_smem);
+	emit_kv_int(IID_ANNK_CUDA_OCC_LIMIT_BLOCKS, occ.block_limit_blocks);
+}
+
 /* EV_CUDA_KERNEL */
 static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 {
@@ -4357,8 +4377,12 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 		emit_kv_int(IID_ANNK_CUDA_GRID_Y, cu->grid_y);
 		emit_kv_int(IID_ANNK_CUDA_GRID_Z, cu->grid_z);
 
-		if (wevent_cuda_kernel_has_attrs(e) && env.emit_cuda_kernel_attrs)
-			emit_cuda_kernel_attrs(cu);
+		if (wevent_cuda_kernel_has_attrs(e)) {
+			if (env.emit_cuda_kernel_attrs)
+				emit_cuda_kernel_attrs(cu);
+			if (env.emit_cuda_occupancy)
+				emit_cuda_kernel_occupancy(task.pid, cu);
+		}
 
 		emit_flow_id2(FLOW_CUDA, task.pid, cu->corr_id);
 	}
@@ -4412,6 +4436,27 @@ static void emit_cuda_kernel_json(struct worker_state *w, const struct wevent *e
 			json_arr_int(j, cu->cluster_y);
 			json_arr_int(j, cu->cluster_z);
 			json_arr_end(j);
+		}
+	}
+
+	if (wevent_cuda_kernel_has_attrs(e) && env.emit_cuda_occupancy) {
+		const struct cuda_dev_info *info = cuda_dev_find(task.pid, cu->device_id);
+		struct cuda_occ occ;
+
+		if (info && cuda_occ_calc(&info->dev, cu, &occ) == 0) {
+			json_subobj_start(j, "occupancy");
+			json_kv_float(j, "blocks_per_sm", "%.3lf", occ.blocks_per_sm);
+			json_kv_float(j, "warps_per_sm", "%.3lf", occ.warps_per_sm);
+			json_kv_float(j, "occupancy", "%.4lf", occ.occupancy);
+			json_kv_int(j, "active_blocks", occ.active_blocks);
+			json_kv_str(j, "limiters", cuda_occ_limiters_str(occ.limiters));
+			json_kv_int(j, "block_limit_warps", occ.block_limit_warps);
+			json_kv_int(j, "block_limit_regs", occ.block_limit_regs);
+			json_kv_int(j, "block_limit_smem", occ.block_limit_smem);
+			json_kv_int(j, "block_limit_blocks", occ.block_limit_blocks);
+			json_kv_int(j, "alloc_regs_per_block", occ.alloc_regs_per_block);
+			json_kv_int(j, "alloc_smem_per_block", occ.alloc_smem_per_block);
+			json_obj_end(j);
 		}
 	}
 	json_obj_end(j);

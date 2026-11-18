@@ -56,6 +56,7 @@
 #define DEFAULT_EMIT_EMBED_STACKS FALSE
 #define DEFAULT_EMIT_PY_COMBINE FALSE
 #define DEFAULT_EMIT_CUDA_KERNEL_ATTRS TRUE
+#define DEFAULT_EMIT_CUDA_OCCUPANCY TRUE
 
 extern bool env_verbose;
 extern int env_debug_level;
@@ -235,6 +236,7 @@ struct env {
 	enum tristate emit_embed_stacks;
 	enum tristate emit_py_combine;
 	enum tristate emit_cuda_kernel_attrs;
+	enum tristate emit_cuda_occupancy;
 
 	int timer_freq_hz;
 	u64 timer_period_ns;	/* derived from timer_freq_hz */
