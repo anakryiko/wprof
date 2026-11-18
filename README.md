@@ -337,10 +337,14 @@ $ sudo ./wprof -f cuda-bpf=PID -Scuda -d1000 -T cuda.pb
 | Option | Processes to trace |
 |---|---|
 | `-f cuda-bpf=PID` | One PID. Repeat for multiple PIDs. |
+| `-f cuda-bpf` or `-f cuda-bpf=nv-smi` | PIDs listed by `nvidia-smi`. |
+| `-f cuda-bpf=all` | Processes with `libcuda` mapped. |
 
 - CUDA API symbols must be in `.dynsym` or `.symtab`.
   Statically linked CUDA runtime APIs are supported. Inlined calls are not traced.
 - Initialize CUDA before attaching. Libraries loaded later are not traced.
-- Discovery must prepare every explicit PID. Any probe attach failure aborts the capture.
-- `-f cuda-bpf=PID` and `-f cuda` are mutually exclusive.
+- Discovery must prepare every explicit PID and every PID reported by
+  `nvidia-smi`, which must find at least one PID. With `=all`, discovery reports
+  and skips targets it cannot prepare. Any probe attach failure aborts the capture.
+- `-f cuda-bpf` and `-f cuda` are mutually exclusive.
 - Requires `uprobe.multi` with PID filtering for all threads. Tested on Linux 6.16.

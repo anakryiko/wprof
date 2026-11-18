@@ -29,6 +29,7 @@ struct cuda_bpf_binary {
 
 struct cuda_bpf_target {
 	int pid;
+	bool required;
 	struct cuda_bpf_binary *binaries;
 	size_t binary_cnt;
 };
@@ -50,18 +51,30 @@ static bool is_driver_library(const char *path)
 	return suffix == '\0' || suffix == '.' || suffix == ' ';
 }
 
-static int add_target(int pid)
+static bool process_has_libcuda(int pid)
+{
+	struct vma_info *vma;
+	wprof_for_each(vma, vma, pid, VMA_QUERY_FILE_BACKED_VMA | VMA_QUERY_VMA_EXECUTABLE) {
+		if (is_driver_library(vma->vma_name))
+			return true;
+	}
+	return false;
+}
+
+static int add_target(int pid, bool required)
 {
 	for (size_t i = 0; i < target_cnt; i++) {
-		if (targets[i].pid == pid)
+		if (targets[i].pid == pid) {
+			targets[i].required |= required;
 			return 0;
+		}
 	}
 	struct cuda_bpf_target *tmp = realloc(targets, (target_cnt + 1) * sizeof(*tmp));
 	if (!tmp)
 		return -ENOMEM;
 
 	targets = tmp;
-	targets[target_cnt] = (struct cuda_bpf_target){ .pid = pid };
+	targets[target_cnt] = (struct cuda_bpf_target){ .pid = pid, .required = required };
 	target_cnt++;
 	return 0;
 }
@@ -243,21 +256,59 @@ int cuda_bpf_prepare(void)
 {
 	int err;
 	for (int i = 0; i < env.cuda_bpf_pid_cnt; i++) {
-		err = add_target(env.cuda_bpf_pids[i]);
+		err = add_target(env.cuda_bpf_pids[i], true);
 		if (err)
 			goto fail;
+	}
+	if (env.cuda_bpf_discovery == CUDA_DISCOVER_SMI) {
+		ensure_nv_smi_pids();
+		if (env.nv_smi_pid_cnt == 0) {
+			eprintf("cuda-bpf: no GPU processes found\n");
+			err = -ENOENT;
+			goto fail;
+		}
+		for (int i = 0; i < env.nv_smi_pid_cnt; i++) {
+			err = add_target(env.nv_smi_pids[i], true);
+			if (err)
+				goto fail;
+		}
+	} else if (env.cuda_bpf_discovery == CUDA_DISCOVER_PROC) {
+		int *pid;
+		wprof_for_each(proc, pid) {
+			if (!process_has_libcuda(*pid))
+				continue;
+			err = add_target(*pid, false);
+			if (err)
+				goto fail;
+		}
 	}
 
 	for (size_t i = 0; i < target_cnt; i++) {
 		struct cuda_bpf_target *target = &targets[i];
 		err = discover_target(target);
-		if (err) {
+		if (err && target->required) {
 			eprintf("cuda-bpf: failed to prepare required PID %d: %d\n", target->pid, err);
 			goto fail;
 		}
+		if (err) {
+			eprintf("WARNING: cuda-bpf: failed to prepare PID %d: %d, skipping...\n", target->pid, err);
+			free_target(target);
+		}
 	}
 
-	return 1;
+	/* Keep ownership in the original slots until all targets are checked. */
+	size_t kept = 0;
+	for (size_t i = 0; i < target_cnt; i++) {
+		if (targets[i].binary_cnt > 0) {
+			targets[kept] = targets[i];
+			kept++;
+		}
+	}
+	target_cnt = kept;
+	if (target_cnt > 0)
+		return 1;
+	eprintf("WARNING: cuda-bpf: no targets could be prepared; CUDA API calls will not be traced\n");
+	err = 0;
 
 fail:
 	cuda_bpf_cleanup();

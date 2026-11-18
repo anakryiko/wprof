@@ -204,7 +204,7 @@ static const struct argp_option opts[] = {
 	/* event subset targeting */
 	{ "feature", 'f', "FEAT", 0,
 	  "Data capture feature selector. Supported: ipi, req[=PATH|PID|comm:GLOB], scx, cuda[=nv-smi|all|PID], "
-	  "cuda-bpf=PID, "
+	  "cuda-bpf[=nv-smi|all|PID], "
 	  "py-stacks[=nv-smi|PID], py-trace[=nv-smi|PID], py-torch[=nv-smi|PID], "
 	  "softirq, hardirq, irq, wq, sched (on by default), wakeup (on by default), task-life (on by default). "
 	  "Request sub-features under -f req: req-ctxs, req-tasks, req-rpc (all on by default), "
@@ -703,12 +703,20 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 		} else if (strcasecmp(arg, "cuda-bpf") == 0 && val == FALSE) {
 			env.capture_cuda_bpf = FALSE;
 			env.cuda_bpf_pid_cnt = 0;
+			env.cuda_bpf_discovery = CUDA_DISCOVER_NONE;
+		} else if (strcasecmp(arg, "cuda-bpf") == 0 || strcasecmp(arg, "cuda-bpf=nv-smi") == 0 ||
+			   strcasecmp(arg, "cuda-bpf=nvidia-smi") == 0) {
+			env.cuda_bpf_discovery = CUDA_DISCOVER_SMI;
+			env.capture_cuda_bpf = TRUE;
+		} else if (strcasecmp(arg, "cuda-bpf=all") == 0) {
+			env.cuda_bpf_discovery = CUDA_DISCOVER_PROC;
+			env.capture_cuda_bpf = TRUE;
 		} else if (strncasecmp(arg, "cuda-bpf=", 9) == 0) {
 			const char *cuda_arg = arg + 9;
 			long long pid_value;
 
 			if (parse_ll(cuda_arg, 10, &pid_value) || pid_value <= 0 || pid_value > INT_MAX) {
-				eprintf("Use -f cuda-bpf=PID with a positive PID to trace CUDA host API calls!\n");
+				eprintf("Use -f cuda-bpf[=nv-smi|all|PID] to trace CUDA host API calls!\n");
 				return -EINVAL;
 			}
 			err = append_int(&env.cuda_bpf_pids, &env.cuda_bpf_pid_cnt, (int)pid_value);

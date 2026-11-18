@@ -1053,7 +1053,7 @@ static int setup_bpf(struct bpf_state *st, struct worker_state *workers, int num
 	}
 
 	bool has_cuda_bpf = false;
-	if (env.cuda_bpf_pid_cnt > 0) {
+	if (env.cuda_bpf_pid_cnt > 0 || env.cuda_bpf_discovery != CUDA_DISCOVER_NONE) {
 		err = cuda_bpf_prepare();
 		if (err < 0) {
 			eprintf("Failed to discover CUDA BPF targets: %d\n", err);
@@ -2270,7 +2270,7 @@ int main(int argc, char **argv)
 	}
 
 	if ((env.cuda_pid_cnt > 0 || env.cuda_discovery != CUDA_DISCOVER_NONE) &&
-	    env.cuda_bpf_pid_cnt > 0) {
+	    (env.cuda_bpf_pid_cnt > 0 || env.cuda_bpf_discovery != CUDA_DISCOVER_NONE)) {
 		eprintf("Pick one CUDA tracing method: -f cuda or -f cuda-bpf!\n");
 		err = -EINVAL;
 		goto cleanup;
