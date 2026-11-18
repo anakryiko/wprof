@@ -110,6 +110,7 @@ enum wprof_extra_param_kind {
 	WEXTRA_STOP_SPEC		= 35,
 	WEXTRA_CUDA_DEVICE		= 36,	/* bloboff: struct wcuda_device; not a CLI option */
 	WEXTRA_CUDA_BPF			= 37,
+	WEXTRA_PYTORCH_PARTS		= 38,	/* value: enum wpytorch_part bits */
 };
 
 struct wprof_extra_param {
@@ -209,6 +210,9 @@ enum wprof_stat_id {
 	WSTAT_CUDA_STR_DROP_CNT,
 	WSTAT_PYTRACE_STR_DROP_CNT,
 	WSTAT_PYTORCH_STR_DROP_CNT,
+	/* PyTorch tracee stats, appended for compat (total + py_cnt entries each) */
+	WSTAT_PYTORCH_INPUTS_DROP_CNT,
+	WSTAT_PYTORCH_INPUTS_DISABLED,
 
 	__WSTAT_CNT,
 };

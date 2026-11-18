@@ -86,6 +86,461 @@ static bool rf_active;
 #define RF_OFF_SEQ_NR		0x0c8
 #define RF_OFF_FWD_THREAD_ID	0x130
 
+/* ==================== Op inputs ====================
+ *
+ * With needs_inputs set, PyTorch boxes each op's arguments into c10::IValues
+ * and passes them to the callbacks as RecordFunction::inputs_. They are encoded
+ * straight out of PyTorch's in-memory objects into the ENTRY record, see enum
+ * wpytorch_payload. None of the layouts read here are ABI: they are hard-coded
+ * for current PyTorch (2026-04 and later) and sanity-checked on every input;
+ * a mismatch before any tensor passed the checks turns input capture off for
+ * the session, a later one drops the op's inputs.
+ */
+#define RF_OFF_INPUTS		0x0d0	/* c10::ArrayRef<const c10::IValue> inputs_: data, size */
+
+static enum wpytorch_part torch_inputs;		/* captured parts */
+static bool torch_inputs_broken;		/* layout check failed, inputs no longer captured */
+static bool torch_layout_seen;			/* a tensor passed the layout check */
+
+/*
+ * Per thread, allocated on its first op with inputs and freed at session end:
+ * an op's inputs are encoded in one pass, into a region per payload, then
+ * packed into rec after struct wpytorch_entry_ext.
+ */
+struct torch_ext_buf {
+	struct torch_ext_buf *next;		/* link in the list of all buffers */
+	u8 regions[NR_WPYTORCH_PAYLOADS][WPYTORCH_INPUTS_MAX_SZ];
+	union {
+		struct wpytorch_event ev;
+		u8 raw[WPYTORCH_MAX_EVENT_SZ];
+	} rec;
+};
+
+static __thread struct torch_ext_buf *torch_ext_tbuf;
+static struct torch_ext_buf *torch_ext_bufs;
+
+static struct torch_ext_buf *torch_ext_buf(void)
+{
+	struct torch_ext_buf *b = torch_ext_tbuf, *old;
+
+	if (b)
+		return b;
+
+	b = malloc(sizeof(*b));
+	old = __atomic_load_n(&torch_ext_bufs, __ATOMIC_RELAXED);
+	do {
+		b->next = old;
+	} while (!__atomic_compare_exchange_n(&torch_ext_bufs, &old, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+	torch_ext_tbuf = b;
+	return b;
+}
+
+/* once no callback runs anymore */
+static void torch_ext_free_bufs(void)
+{
+	struct torch_ext_buf *b, *next;
+
+	for (b = torch_ext_bufs; b; b = next) {
+		next = b->next;
+		free(b);
+	}
+	torch_ext_bufs = NULL;
+}
+
+/*
+ * c10::IValue: an 8-byte payload, interpreted per tag: int64_t, double, bool,
+ * or a pointer to a refcounted object (TensorImpl, ListImpl, ...).
+ */
+struct ivalue {
+	union {
+		u64 payload;
+		s64 as_int;
+		double as_double;
+		const void *ptr;
+	};
+	u32 tag;
+	u32 pad;
+};
+
+/* IValue::Tag values since PyTorch 2.9, which inserted UInt after Int */
+enum {
+	IV_TAG_NONE = 0,
+	IV_TAG_TENSOR = 1,
+	IV_TAG_DOUBLE = 3,
+	IV_TAG_COMPLEX_DOUBLE = 4,
+	IV_TAG_INT = 5,
+	IV_TAG_UINT = 6,
+	IV_TAG_SYM_INT = 7,
+	IV_TAG_SYM_FLOAT = 8,
+	IV_TAG_SYM_BOOL = 9,
+	IV_TAG_BOOL = 10,
+	IV_TAG_LIST = 14,	/* GenericList, also for int[], float[], Tensor[], ... */
+	IV_TAG_LIMIT = 64,	/* loose bound for the layout check; 2.9 has 28 tags, Enum (27) last */
+};
+
+/* NULL or misaligned, so not a pointer to a PyTorch object or IValue array */
+static bool bad_ptr(const void *p)
+{
+	return !p || ((uintptr_t)p & 7);
+}
+
+/*
+ * Refcounted IValue payloads derive from c10::intrusive_ptr_target: vtable
+ * and strong/weak refcounts packed into one u64. ListImpl follows it with
+ * std::vector<IValue> list (begin, end, capacity pointers).
+ */
+#define IV_OBJ_BASE_SZ		16
+#define LIST_OFF_VEC		IV_OBJ_BASE_SZ
+
+/*
+ * TensorImpl follows the base with storage_, autograd_meta_, extra_meta_,
+ * version_counter_ and pyobj_slot_ (8 bytes each), then:
+ *
+ *   +56   size_t sizes_and_strides_.size_ (dim)
+ *   +64   int64_t sizes[5] then strides[5] inline, or a pointer to
+ *         sizes[dim] followed by strides[dim] if dim > 5
+ *   +144  int64_t storage_offset_
+ *   +152  int64_t numel_
+ *   +160  caffe2::TypeMeta data_type_ (u16 index == c10::ScalarType)
+ *   +162  std::optional<c10::Device> device_opt_ (type, index, engaged)
+ *   +165  bitfields
+ *
+ * sizes_and_strides_ is only authoritative under the default sizes/strides
+ * policy; tensors with custom (undefined, nested, Python subclass, ...) or
+ * symbolic sizes aren't recorded.
+ */
+#define TI_DIM		56
+#define TI_SIZES	64
+#define TI_STRIDES	104
+#define TI_NUMEL	152
+#define TI_DTYPE	160
+#define TI_DEV_ENGAGED	164
+#define TI_POLICY_BITS	166	/* sizes_strides_policy_:2 at bit 2, has_symbolic_sizes_strides_ at bit 4 */
+
+/* tensor rank goes into a tag byte's high nibble */
+#define TI_DIM_MAX	14
+
+struct tensor_info {
+	const s64 *sizes;
+	const s64 *strides;
+	u8 dim;
+	u8 dtype;		/* c10::ScalarType */
+};
+
+enum { TI_OK, TI_SKIP, TI_BAD };
+
+/*
+ * Check the layout guess against the tensor: numel_ must be the product of
+ * sizes, dtype a ScalarType and device_opt_'s engaged flag a bool. Sizes
+ * behind a pointer (more than 5 dims) are only read once a tensor with inline
+ * sizes passed.
+ */
+static int tensor_info(const void *impl, struct tensor_info *ti)
+{
+	u64 dim = *(const u64 *)(impl + TI_DIM);
+	u16 dtype = *(const u16 *)(impl + TI_DTYPE);
+	const s64 *sizes = impl + TI_SIZES;
+	const s64 *strides = impl + TI_STRIDES;
+	u64 numel = 1;
+
+	if (dtype >= 64 || *(const u8 *)(impl + TI_DEV_ENGAGED) > 1)
+		return TI_BAD;
+	if (*(const u8 *)(impl + TI_POLICY_BITS) & 0x1c)
+		return TI_SKIP;
+	if (dim > 5) {
+		if (dim > TI_DIM_MAX || !__atomic_load_n(&torch_layout_seen, __ATOMIC_RELAXED))
+			return TI_SKIP;
+		sizes = *(const s64 **)(impl + TI_SIZES);
+		if (bad_ptr(sizes))
+			return TI_BAD;
+		strides = sizes + dim;
+	}
+
+	for (int i = 0; i < dim; i++) {
+		if (sizes[i] < 0)
+			return TI_BAD;
+		numel *= sizes[i];
+	}
+	if (numel != *(const u64 *)(impl + TI_NUMEL))
+		return TI_BAD;
+	if (dim > 0 && !__atomic_load_n(&torch_layout_seen, __ATOMIC_RELAXED))
+		__atomic_store_n(&torch_layout_seen, true, __ATOMIC_RELAXED);
+	ti->sizes = sizes;
+	ti->strides = strides;
+	ti->dim = dim;
+	ti->dtype = dtype;
+	return TI_OK;
+}
+
+/* appends to a payload's region; past its end only counts, so overflow shows in len */
+struct enc {
+	u8 *buf;
+	u32 len;
+};
+
+static void enc_byte(struct enc *w, u8 b)
+{
+	if (w->len < WPYTORCH_INPUTS_MAX_SZ)
+		w->buf[w->len] = b;
+	w->len++;
+}
+
+/* unsigned LEB128: 7 bits per byte, low first, top bit set on all but the last byte */
+static void enc_uvarint(struct enc *w, u64 v)
+{
+	while (v >= 0x80) {
+		enc_byte(w, v | 0x80);
+		v >>= 7;
+	}
+	enc_byte(w, v);
+}
+
+/* zigzag: 0, -1, 1, -2, ... -> 0, 1, 2, 3, ..., then uvarint */
+static void enc_svarint(struct enc *w, s64 v)
+{
+	enc_uvarint(w, ((u64)v << 1) ^ (u64)(v >> 63));
+}
+
+/* raw IEEE 754 bytes, little endian like all supported hosts */
+static void enc_double(struct enc *w, double d)
+{
+	u64 bits;
+
+	memcpy(&bits, &d, sizeof(bits));
+	for (int i = 0; i < 8; i++, bits >>= 8)
+		enc_byte(w, bits);
+}
+
+static void enc_scalar(struct enc *w, const struct ivalue *v, int kind)
+{
+	if (kind == WPYTORCH_IN_INT)
+		enc_svarint(w, v->as_int);
+	else if (kind == WPYTORCH_IN_DOUBLE)
+		enc_double(w, v->as_double);
+	else
+		enc_byte(w, v->payload);
+}
+
+/* sizes and strides of a TENSOR or a recorded tensor of a TENSOR_LIST */
+static void enc_shape(struct enc *w, const struct tensor_info *ti, enum wpytorch_part parts)
+{
+	if (!(parts & WPYTORCH_PART_SHAPES))
+		return;
+	for (int i = 0; i < ti->dim; i++)
+		enc_uvarint(&w[WPYTORCH_PAYLOAD_DIMS], ti->sizes[i]);
+	for (int i = 0; i < ti->dim; i++)
+		enc_uvarint(&w[WPYTORCH_PAYLOAD_STRIDES], ti->strides[i]);
+}
+
+/* list kind by its first n elements: all tensors (or None), all ints, all doubles, or all bools; -1 on a mismatch */
+static int list_kind(const struct ivalue *elems, u32 n)
+{
+	int tensors = 0, nones = 0, ints = 0, doubles = 0, bools = 0;
+
+	if (n == 0)
+		return WPYTORCH_IN_INT_LIST;
+	for (u32 i = 0; i < n; i++) {
+		switch (elems[i].tag) {
+		case IV_TAG_TENSOR:
+			tensors++;
+			break;
+		case IV_TAG_NONE:
+			nones++;
+			break;
+		case IV_TAG_INT:
+			ints++;
+			break;
+		case IV_TAG_DOUBLE:
+			doubles++;
+			break;
+		case IV_TAG_BOOL:
+			if (elems[i].payload > 1)
+				return -1;
+			bools++;
+			break;
+		default:
+			if (elems[i].tag >= IV_TAG_LIMIT)
+				return -1;
+			break;
+		}
+	}
+	if (tensors && tensors + nones == n)
+		return WPYTORCH_IN_TENSOR_LIST;
+	if (ints == n)
+		return WPYTORCH_IN_INT_LIST;
+	if (doubles == n)
+		return WPYTORCH_IN_DOUBLE_LIST;
+	if (bools == n)
+		return WPYTORCH_IN_BOOL_LIST;
+	return WPYTORCH_IN_OTHER;
+}
+
+/* false on a layout mismatch */
+static bool enc_list(struct enc *w, const void *list, enum wpytorch_part parts)
+{
+	const uintptr_t *vec = list + LIST_OFF_VEC;
+	uintptr_t begin = vec[0], end = vec[1], cap = vec[2];
+	const struct ivalue *elems = (const void *)begin;
+	struct tensor_info ti;
+	u32 cnt, n;
+	int kind;
+
+	if (begin > end || end > cap || (end - begin) % sizeof(struct ivalue) || (end && bad_ptr(elems)))
+		return false;
+	cnt = (end - begin) / sizeof(struct ivalue);
+	n = cnt < WPYTORCH_INPUT_LIST_MAX ? cnt : WPYTORCH_INPUT_LIST_MAX;
+	kind = list_kind(elems, n);
+	if (kind < 0)
+		return false;
+	if (kind >= WPYTORCH_IN_INT_LIST && cnt > WPYTORCH_INPUT_LIST_MAX)
+		kind = WPYTORCH_IN_OTHER;
+
+	enc_byte(&w[WPYTORCH_PAYLOAD_TAGS], kind);
+	if (kind == WPYTORCH_IN_TENSOR_LIST) {
+		enc_uvarint(&w[WPYTORCH_PAYLOAD_TAGS], cnt);
+		for (u32 i = 0; i < n; i++) {
+			int res = TI_SKIP;
+
+			if (elems[i].tag == IV_TAG_TENSOR) {
+				if (bad_ptr(elems[i].ptr))
+					return false;
+				res = tensor_info(elems[i].ptr, &ti);
+			}
+			if (res == TI_BAD)
+				return false;
+			/* rank 0 if the tensor isn't recorded */
+			enc_byte(&w[WPYTORCH_PAYLOAD_TAGS], res == TI_OK ? ti.dim : 0);
+			if (res == TI_OK)
+				enc_shape(w, &ti, parts);
+		}
+	} else if (kind != WPYTORCH_IN_OTHER && (parts & WPYTORCH_PART_VALS)) {
+		enc_uvarint(&w[WPYTORCH_PAYLOAD_VALS], cnt);
+		/* list kinds are their element kinds + 3 */
+		for (u32 i = 0; i < cnt; i++)
+			enc_scalar(&w[WPYTORCH_PAYLOAD_VALS], &elems[i], kind - 3);
+	}
+	return true;
+}
+
+/* encodes one input into the payload regions, false on a layout mismatch */
+static bool enc_input(struct enc *w, const struct ivalue *v, enum wpytorch_part parts)
+{
+	struct tensor_info ti;
+	int kind;
+
+	switch (v->tag) {
+	case IV_TAG_TENSOR:
+		if (bad_ptr(v->ptr))
+			return false;
+		switch (tensor_info(v->ptr, &ti)) {
+		case TI_BAD:
+			return false;
+		case TI_SKIP:
+			enc_byte(&w[WPYTORCH_PAYLOAD_TAGS], WPYTORCH_IN_OTHER);
+			return true;
+		}
+		enc_byte(&w[WPYTORCH_PAYLOAD_TAGS], WPYTORCH_IN_TENSOR | ti.dim << 4);
+		enc_shape(w, &ti, parts);
+		if (parts & WPYTORCH_PART_TYPES)
+			enc_byte(&w[WPYTORCH_PAYLOAD_TYPES], ti.dtype);
+		return true;
+	case IV_TAG_LIST:
+		return !bad_ptr(v->ptr) && enc_list(w, v->ptr, parts);
+	case IV_TAG_INT:
+		kind = WPYTORCH_IN_INT;
+		break;
+	case IV_TAG_DOUBLE:
+		kind = WPYTORCH_IN_DOUBLE;
+		break;
+	case IV_TAG_BOOL:
+		if (v->payload > 1)
+			return false;
+		kind = WPYTORCH_IN_BOOL;
+		break;
+	case IV_TAG_COMPLEX_DOUBLE:
+	case IV_TAG_UINT:
+	case IV_TAG_SYM_INT:
+	case IV_TAG_SYM_FLOAT:
+	case IV_TAG_SYM_BOOL:
+		enc_byte(&w[WPYTORCH_PAYLOAD_TAGS], WPYTORCH_IN_SCALAR);
+		return true;
+	default:
+		if (v->tag >= IV_TAG_LIMIT)
+			return false;
+		enc_byte(&w[WPYTORCH_PAYLOAD_TAGS], WPYTORCH_IN_OTHER);
+		return true;
+	}
+	enc_byte(&w[WPYTORCH_PAYLOAD_TAGS], kind);
+	if (parts & WPYTORCH_PART_VALS)
+		enc_scalar(&w[WPYTORCH_PAYLOAD_VALS], v, kind);
+	return true;
+}
+
+/*
+ * Returns ev followed by the op's inputs (struct wpytorch_entry_ext and its
+ * payloads) as a per-thread ENTRY_EXT record, or ev itself if the op has
+ * no inputs or they are dropped.
+ */
+static const struct wpytorch_event *rf_encode_inputs(const void *record_fn, const struct wpytorch_event *ev)
+{
+	const struct ivalue *inputs = *(const struct ivalue **)(record_fn + RF_OFF_INPUTS);
+	size_t cnt = *(const size_t *)(record_fn + RF_OFF_INPUTS + 8);
+	enum wpytorch_part parts = torch_inputs;
+	struct enc w[NR_WPYTORCH_PAYLOADS];
+	struct torch_ext_buf *buf;
+	struct wpytorch_event *rec;
+	struct wpytorch_entry_ext *hdr;
+	size_t sz = 0;
+	u8 *p;
+
+	if (cnt == 0 || __atomic_load_n(&torch_inputs_broken, __ATOMIC_RELAXED))
+		return ev;
+	/* each input takes at least its tag byte */
+	if (cnt > WPYTORCH_INPUTS_MAX_SZ || bad_ptr(inputs))
+		goto mismatch;
+
+	buf = torch_ext_buf();
+	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++)
+		w[i] = (struct enc){ .buf = buf->regions[i] };
+	enc_uvarint(&w[WPYTORCH_PAYLOAD_TAGS], cnt);
+	for (size_t i = 0; i < cnt; i++) {
+		if (!enc_input(w, &inputs[i], parts))
+			goto mismatch;
+	}
+	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++)
+		sz += w[i].len;
+	if (sz > WPYTORCH_INPUTS_MAX_SZ)
+		goto drop;
+
+	/* seq_nr and rf_tid stay 0 if the op has no sequence number */
+	rec = &buf->rec.ev;
+	*rec = *ev;
+	rec->what = WPYTORCH_ENTRY_EXT;
+	hdr = (void *)rec + WPYTORCH_EVENT_SEQ_SZ;
+	*hdr = (struct wpytorch_entry_ext){ .parts = parts };
+	p = (void *)(hdr + 1);
+	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++) {
+		hdr->lens[i] = w[i].len;
+		memcpy(p, w[i].buf, w[i].len);
+		p += w[i].len;
+	}
+	memset(p, 0, (void *)rec + wpytorch_event_sz(rec) - (void *)p);
+	return rec;
+
+mismatch:
+	/* once a tensor passed the layout check, a mismatch only drops the op's inputs */
+	if (!__atomic_load_n(&torch_layout_seen, __ATOMIC_RELAXED)) {
+		if (!__atomic_exchange_n(&torch_inputs_broken, true, __ATOMIC_RELAXED)) {
+			run_ctx->pytorch_inputs_disabled = true;
+			elog("Unexpected PyTorch IValue/TensorImpl layout, disabling op inputs capture\n");
+		}
+		return ev;
+	}
+drop:
+	__atomic_add_fetch(&run_ctx->pytorch_inputs_drop_cnt, 1, __ATOMIC_RELAXED);
+	return ev;
+}
+
 /*
  * RecordFunction start callback.
  *
@@ -129,7 +584,8 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 		ev.rf_tid = fwd_tid ? -(s16)fwd_tid : (s16)*(const u64 *)(record_fn + RF_OFF_THREAD_ID);
 	}
 
-	chunker_write(&torch_chunker, &ev, wpytorch_event_sz(&ev), ts);
+	const struct wpytorch_event *rec = torch_inputs ? rf_encode_inputs(record_fn, &ev) : &ev;
+	chunker_write(&torch_chunker, rec, wpytorch_event_sz(rec), ts);
 
 	*(void **)ret_slot = NULL;
 	return ret_slot;
@@ -404,6 +860,8 @@ static void rf_register(void)
 		.end = tramp_end_fn,
 		.prob = 1.0,
 		.scopes = { [RF_SCOPE_FUNCTION] = true, [RF_SCOPE_BACKWARD_FUNCTION] = true, [RF_SCOPE_USER_SCOPE] = true },
+		/* makes PyTorch box every op's arguments into RecordFunction::inputs_ */
+		.needs_inputs = torch_inputs != 0,
 	};
 
 	rf_callback_handle = rf_add_global_callback(cb);
@@ -467,8 +925,10 @@ static void init_wpytorch_header(struct wpytorch_data_hdr *hdr)
 /* ==================== Public API ==================== */
 
 /* Always consumes events_fd and respool_fd: keeps them via fdopen on success, closes them on failure. */
-int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addrs, int sym_addr_cnt)
+int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addrs, int sym_addr_cnt,
+			  enum wpytorch_part parts)
 {
+	char parts_str[32] = "";
 	int err = 0;
 
 	if (sym_addr_cnt != PYTORCH_SYM_CNT) {
@@ -498,6 +958,16 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 		err = -ENOMEM;
 		goto cleanup;
 	}
+
+	torch_inputs = parts & WPYTORCH_PART_INPUTS;
+	torch_inputs_broken = false;
+	torch_layout_seen = false;
+	for (int i = 0; i < ARRAY_SIZE(wpytorch_input_part_names); i++) {
+		if (torch_inputs & (1 << i))
+			strcat(strcat(parts_str, " "), wpytorch_input_part_names[i]);
+	}
+	if (torch_inputs)
+		vlog("PyTorch op inputs capture:%s\n", parts_str);
 
 	err = chunker_init(&torch_chunker, events_fd, INJ_FEAT_PYTORCH, TORCH_DUMP_BUF_SZ);
 	if (err)
@@ -554,6 +1024,7 @@ int pytorch_session_finalize(void)
 
 	/* finalize the headerless event stream: just flush and close */
 	chunker_finalize(&torch_chunker);
+	torch_ext_free_bufs();
 	run_ctx->pytorch_event_cnt = torch_chunker.total_event_cnt;
 	run_ctx->pytorch_byte_sz = torch_chunker.total_byte_sz;
 	run_ctx->pytorch_str_drop_cnt = strpool__drop_cnt(torch_respool_strs);

@@ -19,6 +19,8 @@
 #include "wevent.h"
 #include "stacktrace.h"
 #include "cuda_data.h"
+#include "pytorch_data.h"
+#include "emit_pytorch.h"
 #include "demangle.h"
 #include "requests.h"
 #include "utrace_cfg.h"
@@ -4973,6 +4975,81 @@ static u64 ensure_pytorch_thread_track(int tid)
 	return track_uuid;
 }
 
+static const struct {
+	int annk;		/* IID_ANNK_xxx */
+	const char *json_key;
+	enum wpytorch_part part;
+} pytorch_input_keys[] = {
+	[PTIK_DIMS] = { IID_ANNK_INPUT_DIMS, "dims", WPYTORCH_PART_SHAPES },
+	[PTIK_STRIDES] = { IID_ANNK_INPUT_STRIDES, "strides", WPYTORCH_PART_SHAPES },
+	[PTIK_TYPES] = { IID_ANNK_INPUT_TYPES, "types", WPYTORCH_PART_TYPES },
+	[PTIK_VALS] = { IID_ANNK_INPUT_VALS, "vals", WPYTORCH_PART_VALS },
+};
+
+/* rendered op inputs; annotations point into these until the event is written out */
+static __thread struct sbuf pytorch_input_bufs[NR_PYTORCH_INPUT_KEYS];
+
+/* inputs parts both recorded for the op and asked for, without vals if no input has one */
+static enum wpytorch_part pytorch_inputs_parts(const struct wevent *e, const struct wpytorch_entry_ext **in)
+{
+	const struct wpytorch_entry_ext *inputs = wevent_pytorch_ext(e);
+	enum wpytorch_part parts;
+
+	if (!inputs)
+		return 0;
+	parts = inputs->parts & env.capture_pytorch_inputs;
+	if (inputs->lens[WPYTORCH_PAYLOAD_VALS] == 0)
+		parts &= ~WPYTORCH_PART_VALS;
+	*in = inputs;
+	return parts;
+}
+
+/* shapes and types repeat a lot, so they are interned; vals are mostly unique */
+static void emit_pytorch_inputs(const struct wevent *e)
+{
+	const struct wpytorch_entry_ext *in;
+	enum wpytorch_part parts = pytorch_inputs_parts(e, &in);
+	int dict;
+
+	if (parts == 0)
+		return;
+	dict = emit_kv_dict_begin(IID_ANNK_INPUTS);
+	for (int k = 0; k < NR_PYTORCH_INPUT_KEYS; k++) {
+		const char *s;
+
+		if (!(parts & pytorch_input_keys[k].part))
+			continue;
+
+		s = pytorch_inputs_render(in, k, &pytorch_input_bufs[k]);
+		if (k == PTIK_VALS)
+			emit_kv_str(pytorch_input_keys[k].annk, s);
+		else
+			emit_kv_str(pytorch_input_keys[k].annk, iid_str(emit_intern_str(&em.annv_iids, s), s));
+	}
+	emit_kv_dict_end(dict);
+}
+
+static void emit_pytorch_inputs_json(struct json_state *j, const struct wevent *e)
+{
+	const struct wpytorch_entry_ext *in;
+	enum wpytorch_part parts = pytorch_inputs_parts(e, &in);
+
+	if (parts == 0)
+		return;
+	json_subobj_start(j, "inputs");
+	for (int k = 0; k < NR_PYTORCH_INPUT_KEYS; k++) {
+		struct sbuf *sb = &pytorch_input_bufs[k];
+
+		if (!(parts & pytorch_input_keys[k].part))
+			continue;
+
+		pytorch_inputs_render(in, k, sb);
+		json_key(j, pytorch_input_keys[k].json_key);
+		json_write(j, sb->buf, sb->len);
+	}
+	json_obj_end(j);
+}
+
 /* both ends of a forward/backward op link get the same (forward task, seq) flow id */
 static void emit_pytorch_link(const struct wevent *e)
 {
@@ -5002,6 +5079,7 @@ static void uscope_emit_begin(struct worker_state *w, struct uscope_entry *u)
 
 	emit_slice_begin(track_uuid, u->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
 		emit_pytorch_link(e);
+		emit_pytorch_inputs(e);
 	}
 }
 
@@ -5207,6 +5285,7 @@ static void emit_pytorch_event_split(struct worker_state *w, const struct wevent
 	if (e->kind == EV_PYTORCH_ENTRY) {
 		emit_slice_begin(track_uuid, e->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
 			emit_pytorch_link(e);
+			emit_pytorch_inputs(e);
 		}
 		st->pytorch_depth++;
 	} else {
@@ -5241,6 +5320,7 @@ static void emit_pytorch_event_json(struct worker_state *w, const struct wevent 
 		if (e->flags & WEF_PYTORCH_LINKED)
 			json_kv_bool(j, "linked", true);
 	}
+	emit_pytorch_inputs_json(j, e);
 	json_obj_end(j);
 }
 

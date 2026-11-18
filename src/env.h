@@ -11,6 +11,7 @@
 #include "pytrace.h"
 #include "requests.h"
 #include "utrace_cfg.h"
+#include "pytorch_data.h"
 
 #define WPROF_VERSION "0.8.1"
 
@@ -223,6 +224,7 @@ struct env {
 	enum tristate capture_wakeup;	/* waker/wakee tracking */
 	enum tristate capture_task_life;	/* task lifetime events (fork/exec/exit/rename) */
 	enum tristate capture_wq;	/* kernel workqueue execution */
+	enum wpytorch_part capture_pytorch_inputs;
 
 	/* trace visualization features */
 	enum tristate emit_sched_view;
@@ -386,6 +388,18 @@ static inline bool cfg_has_feat(u64 cfg_bits, const struct capture_feature *f)
 	bool bit = !!(cfg_bits & f->cfg_bit);
 
 	return f->inverted ? !bit : bit;
+}
+
+/* op input parts, e.g. "shapes,types" */
+static inline const char *pytorch_inputs_str(enum wpytorch_part parts)
+{
+	const char *s = "";
+
+	for (int i = 0; i < ARRAY_SIZE(wpytorch_input_part_names); i++) {
+		if (parts & (1 << i))
+			s = sfmt("%s,%s", s, wpytorch_input_part_names[i]);
+	}
+	return s[0] ? s + 1 : "none";
 }
 
 static inline const char *req_pmu_layer_str(enum req_pmu_layer layer)

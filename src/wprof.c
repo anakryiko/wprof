@@ -126,6 +126,23 @@ const struct emit_feature emit_features[] = {
 
 const int emit_feature_cnt = ARRAY_SIZE(emit_features);
 
+/* -f py-torch-inputs flags selecting op input parts */
+static const char *pytorch_inputs_param_str(enum wpytorch_part parts)
+{
+	if ((parts & WPYTORCH_PART_INPUTS) == WPYTORCH_PART_INPUTS)
+		return "-f py-torch-inputs=all";
+	if ((parts & WPYTORCH_PART_INPUTS) == 0)
+		return "-f no-py-torch-inputs";
+
+	const char *s = "";
+
+	for (int i = 0; i < ARRAY_SIZE(wpytorch_input_part_names); i++) {
+		if (parts & (1 << i))
+			s = sfmt("%s -f py-torch-inputs=%s", s, wpytorch_input_part_names[i]);
+	}
+	return s + 1;
+}
+
 /*
  * Render an extra param as the CLI option that produced it. -e options carry
  * their on/off value in the union; everything else carries an optional string
@@ -182,6 +199,7 @@ const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra
 	case WEXTRA_REQ_TASKS:			return e->value ? "-f req-tasks" : "-f no-req-tasks";
 	case WEXTRA_REQ_RPC:			return e->value ? "-f req-rpc" : "-f no-req-rpc";
 	case WEXTRA_CUDA_BPF:			return e->value ? "-f cuda-bpf" : "-f no-cuda-bpf";
+	case WEXTRA_PYTORCH_PARTS:		return pytorch_inputs_param_str(e->value);
 	default:
 		BUG("unknown extra param kind %d\n", e->kind);
 	}
@@ -606,6 +624,11 @@ skip_rusage:
 		u64 pytrace_str_drop_cnt = wstat(s, WSTAT_PYTRACE_STR_DROP_CNT, 1 + i);
 		if (pytrace_str_drop_cnt > 0)
 			eprintf("!!! PyTrace %s: %llu strings dropped.\n", name, pytrace_str_drop_cnt);
+		u64 inputs_drop_cnt = wstat(s, WSTAT_PYTORCH_INPUTS_DROP_CNT, 1 + i);
+		if (wstat(s, WSTAT_PYTORCH_INPUTS_DISABLED, 1 + i))
+			eprintf("!!! PyTorch %s: op inputs capture disabled, unexpected IValue/TensorImpl layout.\n", name);
+		if (inputs_drop_cnt > 0)
+			eprintf("!!! PyTorch %s: inputs of %llu ops dropped.\n", name, inputs_drop_cnt);
 		if (env.verbose || env.emit_stats) {
 			if (env.capture_pytorch == TRUE)
 				eprintf("PyTorch %s: %llu events, %.3lfMBs.\n", name,
@@ -2703,6 +2726,7 @@ int main(int argc, char **argv)
 		enum tristate rec_req_rpc = DEFAULT_CAPTURE_REQ_RPC;
 		enum req_pmu_layer rec_req_pmu = DEFAULT_REQ_PMU_LAYER;
 		enum tristate rec_cuda_bpf = DEFAULT_CAPTURE_CUDA_BPF;
+		enum wpytorch_part rec_pytorch_inputs = 0;
 		for (u64 i = 0; i < dump_hdr->extra_cnt; i++) {
 			struct wprof_extra_param *ep = wevent_extra_param(dump_hdr, i);
 			const char *val = ep->stroff ? wevent_str(dump_hdr, ep->stroff) : "";
@@ -2806,6 +2830,9 @@ int main(int argc, char **argv)
 			case WEXTRA_CUDA_BPF:
 				rec_cuda_bpf = ep->value;
 				break;
+			case WEXTRA_PYTORCH_PARTS:
+				rec_pytorch_inputs = ep->value;
+				break;
 			case WEXTRA_METADATA:
 			case WEXTRA_STATS:
 			case WEXTRA_PMU:
@@ -2855,6 +2882,12 @@ int main(int argc, char **argv)
 			err = -EINVAL;
 			goto cleanup;
 		}
+		if (env.capture_pytorch_inputs != WPYTORCH_PART_UNSET && (env.capture_pytorch_inputs & ~rec_pytorch_inputs)) {
+			eprintf("replay: PyTorch op inputs '%s' requested, but '%s' recorded in data dump!\n",
+				pytorch_inputs_str(env.capture_pytorch_inputs), pytorch_inputs_str(rec_pytorch_inputs));
+			err = -EINVAL;
+			goto cleanup;
+		}
 		if (env.capture_req_ctxs == UNSET)
 			env.capture_req_ctxs = rec_req_ctxs;
 		if (env.capture_req_tasks == UNSET)
@@ -2865,6 +2898,8 @@ int main(int argc, char **argv)
 			env.req_pmu_layer = rec_req_pmu;
 		if (env.capture_cuda_bpf == UNSET)
 			env.capture_cuda_bpf = rec_cuda_bpf;
+		if (env.capture_pytorch_inputs == WPYTORCH_PART_UNSET)
+			env.capture_pytorch_inputs = rec_pytorch_inputs;
 
 		err = req_pmu_check_sched();
 		if (err)
@@ -3048,6 +3083,14 @@ int main(int argc, char **argv)
 	err = req_pmu_check_sched();
 	if (err)
 		goto cleanup;
+
+	if (env.capture_pytorch_inputs == WPYTORCH_PART_UNSET)
+		env.capture_pytorch_inputs = 0;
+	if (env.capture_pytorch_inputs && env.capture_pytorch != TRUE) {
+		eprintf("-f py-torch-inputs requires PyTorch tracing; add -f py-torch!\n");
+		err = -EINVAL;
+		goto cleanup;
+	}
 
 	/* resolve emit (-e) options not set on the CLI */
 	for (int i = 0; i < emit_feature_cnt; i++) {

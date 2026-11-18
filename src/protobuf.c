@@ -422,6 +422,11 @@ static const char *pb_annk_strs[] = {
 	[IID_ANNK_CUDA_CLUSTER_Z] = "cluster_z",
 	[IID_ANNK_PYTRACE_FILE] = "file",
 	[IID_ANNK_PYTRACE_LINENO] = "lineno",
+	[IID_ANNK_INPUTS] = "inputs",
+	[IID_ANNK_INPUT_DIMS] = "dims",
+	[IID_ANNK_INPUT_STRIDES] = "strides",
+	[IID_ANNK_INPUT_TYPES] = "types",
+	[IID_ANNK_INPUT_VALS] = "vals",
 	[IID_ANNK_SAMPLE_PERIOD] = "sample_period",
 };
 

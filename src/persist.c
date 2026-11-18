@@ -888,21 +888,14 @@ static long rf_fwd_key(u32 task_id, s64 seq)
 	return hash_mix64(task_id) ^ seq;
 }
 
-/* off is where dst will be written, relative to the start of events */
-int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event *e, struct wevent *dst,
-			  u64 off, int host_pid, int ns_pid, const char *proc_name, const char *strs)
+/*
+ * Fill in dst's autograd sequence fields; false if the op has none, or its
+ * forward op wasn't captured.
+ */
+static bool persist_rf_seq(struct persist_state *ps, const struct wpytorch_event *e, struct wevent *dst,
+			   u64 off, int host_pid, const struct tid_cache_value *ti)
 {
-	/* resolve the (possibly namespaced) tid to a task */
-	struct tid_cache_value *ti = resolve_cuda_host_tid(ps, host_pid, proc_name, ns_pid, e->tid);
-
-	dst->flags = 0;
-	dst->task_id = ti->task_id;
-	dst->cpu = 0;
-	dst->numa_node = 0;
-	dst->ts = e->ts;
-	dst->sz = WEVENT_RF_SZ;
-	dst->kind = (e->what == WPYTORCH_EXIT) ? EV_PYTORCH_EXIT : EV_PYTORCH_ENTRY;
-	dst->rf.name_stroff = e->name_off ? persist_stroff(ps, strs + e->name_off) : 0;
+	long fwd_task_id = 0, fwd_off;
 
 	/*
 	 * Map RecordFunction thread ids to tasks: a forward op's thread is known
@@ -918,32 +911,62 @@ int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event 
 	 * claims the right candidate. That forward op is already written out by
 	 * then, so it is flagged later, see rf_link_offs.
 	 */
-	if (e->what == WPYTORCH_ENTRY_SEQ) {
-		long fwd_task_id = 0, fwd_off;
+	if (!wpytorch_has_seq(e))
+		return false;
 
-		if (e->rf_tid > 0) {
-			if (ti->task_id) {
-				hashmap__set(ps->rf_tasks, ((u64)host_pid << 32) | (u32)e->rf_tid, ti->task_id, NULL, NULL);
-				hashmap__set(ps->rf_fwds, rf_fwd_key(ti->task_id, e->seq_nr), off, NULL, NULL);
-			}
-		} else {
-			if (!hashmap__find(ps->rf_tasks, ((u64)host_pid << 32) | (u32)-e->rf_tid, &fwd_task_id))
-				return dst->sz;
-
-			if (hashmap__delete(ps->rf_fwds, rf_fwd_key(fwd_task_id, e->seq_nr), NULL, &fwd_off)) {
-				if (ps->rf_link_cnt == ps->rf_link_cap) {
-					ps->rf_link_cap = ps->rf_link_cap ? ps->rf_link_cap * 2 : 1024;
-					ps->rf_link_offs = realloc(ps->rf_link_offs,
-								   ps->rf_link_cap * sizeof(*ps->rf_link_offs));
-				}
-				ps->rf_link_offs[ps->rf_link_cnt++] = fwd_off;
-				dst->flags |= WEF_PYTORCH_LINKED;
-			}
+	if (e->rf_tid > 0) {
+		if (ti->task_id) {
+			hashmap__set(ps->rf_tasks, ((u64)host_pid << 32) | (u32)e->rf_tid, ti->task_id, NULL, NULL);
+			hashmap__set(ps->rf_fwds, rf_fwd_key(ti->task_id, e->seq_nr), off, NULL, NULL);
 		}
+	} else {
+		if (!hashmap__find(ps->rf_tasks, ((u64)host_pid << 32) | (u32)-e->rf_tid, &fwd_task_id))
+			return false;
 
+		if (hashmap__delete(ps->rf_fwds, rf_fwd_key(fwd_task_id, e->seq_nr), NULL, &fwd_off)) {
+			if (ps->rf_link_cnt == ps->rf_link_cap) {
+				ps->rf_link_cap = ps->rf_link_cap ? ps->rf_link_cap * 2 : 1024;
+				ps->rf_link_offs = realloc(ps->rf_link_offs,
+							   ps->rf_link_cap * sizeof(*ps->rf_link_offs));
+			}
+			ps->rf_link_offs[ps->rf_link_cnt++] = fwd_off;
+			dst->flags |= WEF_PYTORCH_LINKED;
+		}
+	}
+
+	dst->rf.fwd_task_id = fwd_task_id;
+	dst->rf.seq_nr = e->seq_nr;
+	return true;
+}
+
+/* off is where dst will be written, relative to the start of events */
+int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event *e, struct wevent *dst,
+			  u64 off, int host_pid, int ns_pid, const char *proc_name, const char *strs)
+{
+	/* resolve the (possibly namespaced) tid to a task */
+	struct tid_cache_value *ti = resolve_cuda_host_tid(ps, host_pid, proc_name, ns_pid, e->tid);
+
+	dst->flags = 0;
+	dst->task_id = ti->task_id;
+	dst->cpu = 0;
+	dst->numa_node = 0;
+	dst->ts = e->ts;
+	dst->sz = WEVENT_RF_SZ;
+	dst->kind = (e->what == WPYTORCH_EXIT) ? EV_PYTORCH_EXIT : EV_PYTORCH_ENTRY;
+	dst->rf.name_stroff = e->name_off ? persist_stroff(ps, strs + e->name_off) : 0;
+	dst->rf.fwd_task_id = 0;
+	dst->rf.seq_nr = 0;
+
+	if (persist_rf_seq(ps, e, dst, off, host_pid, ti))
 		dst->sz = WEVENT_RF_SEQ_SZ;
-		dst->rf.fwd_task_id = fwd_task_id;
-		dst->rf.seq_nr = e->seq_nr;
+
+	/* op inputs are kept as recorded (header, payloads, zero padding to 8) and decoded only at emit time */
+	if (wpytorch_has_ext(e)) {
+		size_t in_sz = wpytorch_event_sz(e) - WPYTORCH_EVENT_SEQ_SZ;
+
+		memcpy(&dst->rf.ext, wpytorch_entry_ext(e), in_sz);
+		dst->flags |= WEF_PYTORCH_EXT;
+		dst->sz = WEVENT_RF_SEQ_SZ + in_sz;
 	}
 
 	return dst->sz;

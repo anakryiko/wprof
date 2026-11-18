@@ -994,13 +994,14 @@ covering autograd threads and other C++ threads.
 
 #### `pytorch_entry` — PyTorch operator entry
 
-| Field      | Type   | Description                                                      |
-|------------|--------|------------------------------------------------------------------|
-| `task`     | task   | Thread entering the operator                                     |
-| `name`     | string | Operator name (e.g., `"aten::mm"`)                               |
-| `seq`      | int    | Optional. Non-zero autograd sequence number, if the op has one   |
-| `fwd_task` | task   | Optional, backward ops only. Thread that ran the forward op      |
-| `linked`   | bool   | Optional. `true` on both ends of a forward/backward op link      |
+| Field           | Type   | Description                                                             |
+|-----------------|--------|-------------------------------------------------------------------------|
+| `task`          | task   | Thread entering the operator                                            |
+| `name`          | string | Operator name (e.g., `"aten::mm"`)                                      |
+| `seq`           | int    | Optional. Non-zero autograd sequence number, if the op has one          |
+| `fwd_task`      | task   | Optional, backward ops only. Thread that ran the forward op             |
+| `linked`        | bool   | Optional. `true` on both ends of a forward/backward op link             |
+| `inputs`        | object | Optional. Op inputs, with `-f py-torch-inputs`, see below               |
 
 A backward op (`fwd_task` set) corresponds to a forward op on `fwd_task`'s
 thread with the same `seq`. Several forward ops can share a `seq` (e.g.
@@ -1010,12 +1011,33 @@ pairs them up at capture time and sets `linked` on both: the forward op of a
 linked backward op is the linked op on `fwd_task`'s thread with the same `seq`.
 Either end may be filtered out of the output, e.g. by time range.
 
+The `inputs` object has the arrays of the captured `-f py-torch-inputs` parts:
+`dims` and `strides` for `shapes`, `types` for `types`, and `vals` for `vals`.
+Each has one element per op input, in argument order. `vals` is left out for
+ops without scalar inputs.
+
+| Array     | Element per input                                                                          |
+|-----------|--------------------------------------------------------------------------------------------|
+| `dims`    | Tensor: array of sizes. Tensor list: array of size arrays, one per tensor (first 32 only). |
+|           | Otherwise `[]`                                                                             |
+| `strides` | Tensor strides, laid out like `dims`                                                       |
+| `types`   | Tensor: dtype (e.g., `"float32"`, `"bfloat16"`). Otherwise `"Scalar"`, `"ScalarList"`,     |
+|           | `"TensorList"`, or `""`                                                                    |
+| `vals`    | Int, float, or bool scalar: its value. Scalar list: array of values (up to 32 elements).   |
+|           | Otherwise `null`. Non-finite floats are the strings `"inf"`, `"-inf"`, `"nan"`             |
+
 ```json
 {
   "ts": 0.600100000,
   "t": "pytorch_entry",
   "task": {"tid": 1234, "pid": 1000, "comm": "pt_autograd_0"},
-  "name": "aten::mm"
+  "name": "aten::addmm",
+  "inputs": {
+    "dims": [[4096], [256, 1024], [1024, 4096], [], []],
+    "strides": [[1], [1024, 1], [1, 1024], [], []],
+    "types": ["bfloat16", "bfloat16", "bfloat16", "Scalar", "Scalar"],
+    "vals": [null, null, null, 1, 1]
+  }
 }
 ```
 

@@ -12,7 +12,101 @@ enum wpytorch_what {
 	WPYTORCH_ENTRY = 20,
 	WPYTORCH_EXIT  = 21,
 	WPYTORCH_ENTRY_SEQ = 22,	/* ENTRY carrying autograd sequence info (seq_nr, rf_tid) */
+	WPYTORCH_ENTRY_EXT = 23,	/* ENTRY carrying extension parts (op inputs), and sequence info if seq_nr != 0 */
 };
+
+/*
+ * ENTRY_EXT parts: what the injectee is set up to capture
+ * (inj_msg_pytorch_setup.parts), an ENTRY_EXT record holds
+ * (wpytorch_entry_ext.parts) and WEXTRA_PYTORCH_PARTS records. The input parts
+ * are what -f py-torch-inputs=PART flags select.
+ */
+enum wpytorch_part {
+	WPYTORCH_PART_SHAPES = 0x1,	/* tensor sizes and strides */
+	WPYTORCH_PART_TYPES = 0x2,	/* tensor dtypes */
+	WPYTORCH_PART_VALS = 0x4,	/* scalar and scalar list values */
+	WPYTORCH_PART_INPUTS = WPYTORCH_PART_SHAPES | WPYTORCH_PART_TYPES | WPYTORCH_PART_VALS,
+	WPYTORCH_PART_UNSET = -1,	/* wprof only: parts not set on the command line or by the data */
+};
+
+/* PART names of -f py-torch-inputs=PART, by bit number of enum wpytorch_part */
+static const char *const wpytorch_input_part_names[] = { "shapes", "types", "vals" };
+
+/*
+ * Op inputs: the op's arguments as RecordFunction::inputs() has them, i.e.
+ * the c10::IValues the dispatcher boxed them into, encoded compactly in the
+ * tracee and only decoded and rendered at emit time. The encoding is split
+ * into five payloads, each holding one part of all inputs, in input order:
+ *
+ *   tags     uvarint input count, then a tag byte per input: its kind (enum
+ *            wpytorch_input_kind) in the low nibble and, for TENSOR, its rank
+ *            (number of dims, 0..14) in the high nibble. A TENSOR_LIST tag is
+ *            followed by the uvarint tensor count and a rank byte for each of
+ *            the first WPYTORCH_INPUT_LIST_MAX tensors (0 if the tensor's
+ *            sizes can't be read, e.g. a None in Tensor?[]).
+ *   dims     uvarint sizes of each TENSOR and each recorded tensor of a
+ *            TENSOR_LIST, rank values per tensor.
+ *   strides  uvarint strides, laid out like dims.
+ *   types    dtype byte (c10::ScalarType) of each TENSOR; tensors of a
+ *            TENSOR_LIST have none.
+ *   vals     INT as zigzag varint, DOUBLE as 8 raw bytes, BOOL as one byte,
+ *            *_LIST as uvarint element count followed by the elements
+ *            encoded the same way.
+ *
+ * uvarint is unsigned LEB128: 7 bits per byte, low bits first, top bit set on
+ * all but the last byte. Zigzag varint is the uvarint of (v << 1) ^ (v >> 63),
+ * mapping small negative numbers to small unsigned ones (0, -1, 1, -2 -> 0, 1,
+ * 2, 3).
+ */
+enum wpytorch_payload {
+	WPYTORCH_PAYLOAD_TAGS,
+	WPYTORCH_PAYLOAD_DIMS,
+	WPYTORCH_PAYLOAD_STRIDES,
+	WPYTORCH_PAYLOAD_TYPES,
+	WPYTORCH_PAYLOAD_VALS,
+	NR_WPYTORCH_PAYLOADS,
+};
+
+/*
+ * Extension of an ENTRY_EXT record, laid out after struct wpytorch_event as:
+ *
+ *   struct wpytorch_entry_ext
+ *   fixed-size data of each set part that has any, in part bit order (no
+ *   part has any yet), each a multiple of 8 bytes
+ *   variable-size payloads, back to back in enum wpytorch_payload order
+ *   zero padding to 8 bytes
+ *
+ * The payload of a part that wasn't captured is empty, as is one with nothing
+ * to record (e.g. dims of an op without tensor inputs); parts tells them apart.
+ */
+struct wpytorch_entry_ext {
+	u16 parts;			/* captured parts, enum wpytorch_part bits */
+	u16 lens[NR_WPYTORCH_PAYLOADS];	/* payload sizes, in enum wpytorch_payload order */
+	u16 reserved[2];		/* zero */
+};
+
+/* low nibble of a tag byte, see enum wpytorch_payload; *_LIST kinds are their element kind + 3 */
+enum wpytorch_input_kind {
+	WPYTORCH_IN_OTHER = 0,		/* nothing recorded: None, string, undefined or unreadable tensor, ... */
+	WPYTORCH_IN_TENSOR = 1,
+	WPYTORCH_IN_TENSOR_LIST = 2,
+	WPYTORCH_IN_INT = 3,
+	WPYTORCH_IN_DOUBLE = 4,
+	WPYTORCH_IN_BOOL = 5,
+	WPYTORCH_IN_INT_LIST = 6,	/* also empty lists, whatever their element type */
+	WPYTORCH_IN_DOUBLE_LIST = 7,
+	WPYTORCH_IN_BOOL_LIST = 8,
+	WPYTORCH_IN_SCALAR = 9,		/* complex, unsigned or symbolic scalar, value not recorded */
+};
+
+/*
+ * Like in Kineto (which uses 30), scalar lists are recorded if they have up to
+ * this many elements and not at all otherwise; of tensor lists, which Kineto
+ * records in full, only the first this many tensors are.
+ */
+#define WPYTORCH_INPUT_LIST_MAX 32
+/* payload bytes of one op's inputs; an op whose inputs don't fit gets none */
+#define WPYTORCH_INPUTS_MAX_SZ 4096
 
 struct wpytorch_data_hdr {
 	char magic[6]; /* "WPYTO\0" */
@@ -27,10 +121,12 @@ struct wpytorch_data_hdr {
  * RecordFunction (pytorch) event: an op entry/exit. Pytorch is the high-volume
  * stream, so the record is kept compact -- just a tid and the op name offset.
  *
- * Records are variable-sized (see wpytorch_event_sz()): only WPYTORCH_ENTRY_SEQ
- * records carry the autograd fields after name_off, all others end right after
- * name_off. seq_nr and rf_tid must only be accessed if what is
- * WPYTORCH_ENTRY_SEQ.
+ * Records are variable-sized (see wpytorch_event_sz()): ENTRY_SEQ and
+ * ENTRY_EXT records carry the autograd fields after name_off (seq_nr is 0
+ * in ENTRY_EXT of an op without one), ENTRY_EXT then its extension (see
+ * struct wpytorch_entry_ext), padded to 8 bytes. All others end right
+ * after name_off. seq_nr and rf_tid must only be accessed if
+ * wpytorch_has_seq().
  *
  * WPYTORCH_ENTRY_SEQ is the ENTRY of an op that has an autograd sequence number.
  * A forward op gets the recording thread's current sequence number; the backward
@@ -51,7 +147,7 @@ struct wpytorch_event {
 	u8  what:8;		/* enum wpytorch_what */
 	u32 name_off:24;	/* op name offset into the string table */
 
-	/* WPYTORCH_ENTRY_SEQ only, packed into one u64 */
+	/* WPYTORCH_ENTRY_SEQ and WPYTORCH_ENTRY_EXT only, packed into one u64 */
 	u64 seq_nr:48;		/* autograd sequence number */
 	s16 rf_tid;		/* forward op: recording thread's RecordFunction thread id;
 				 * backward op: negated thread id of its forward op */
@@ -62,8 +158,37 @@ _Static_assert(sizeof(struct wpytorch_event) == 24, "seq_nr and rf_tid must pack
 #define WPYTORCH_EVENT_SEQ_SZ	sizeof(struct wpytorch_event)
 #define WPYTORCH_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ - sizeof(u64))
 
+#define WPYTORCH_MAX_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ + sizeof(struct wpytorch_entry_ext) + WPYTORCH_INPUTS_MAX_SZ + 8)
+
+static inline bool wpytorch_has_ext(const struct wpytorch_event *e)
+{
+	return e->what == WPYTORCH_ENTRY_EXT;
+}
+
+static inline bool wpytorch_has_seq(const struct wpytorch_event *e)
+{
+	return e->what == WPYTORCH_ENTRY_SEQ || (e->what == WPYTORCH_ENTRY_EXT && e->seq_nr != 0);
+}
+
+static inline const struct wpytorch_entry_ext *wpytorch_entry_ext(const struct wpytorch_event *e)
+{
+	return (const void *)e + WPYTORCH_EVENT_SEQ_SZ;
+}
+
+/* header plus payloads */
+static inline size_t wpytorch_entry_ext_sz(const struct wpytorch_entry_ext *in)
+{
+	size_t sz = sizeof(*in);
+
+	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++)
+		sz += in->lens[i];
+	return sz;
+}
+
 static inline size_t wpytorch_event_sz(const struct wpytorch_event *e)
 {
+	if (wpytorch_has_ext(e))
+		return (WPYTORCH_EVENT_SEQ_SZ + wpytorch_entry_ext_sz(wpytorch_entry_ext(e)) + 7) & ~7UL;
 	return e->what == WPYTORCH_ENTRY_SEQ ? WPYTORCH_EVENT_SEQ_SZ : WPYTORCH_EVENT_SZ;
 }
 
