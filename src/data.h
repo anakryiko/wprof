@@ -109,6 +109,7 @@ enum wprof_extra_param_kind {
 	WEXTRA_REQ_RPC			= 34,
 	WEXTRA_STOP_SPEC		= 35,
 	WEXTRA_CUDA_DEVICES		= 36,	/* bloboff: struct wprof_cuda_devices; not a CLI option */
+	WEXTRA_EMIT_CUDA_KERNEL_ATTRS	= 37,
 };
 
 /* CUDA devices visible to one traced process, persisted via WEXTRA_CUDA_DEVICES */

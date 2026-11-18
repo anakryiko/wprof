@@ -716,6 +716,19 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_kernel.block_x = e->cuda_kernel.block_x;
 		dst->cuda_kernel.block_y = e->cuda_kernel.block_y;
 		dst->cuda_kernel.block_z = e->cuda_kernel.block_z;
+		dst->cuda_kernel.static_smem = e->cuda_kernel.static_smem;
+		dst->cuda_kernel.dynamic_smem = e->cuda_kernel.dynamic_smem;
+		dst->cuda_kernel.local_mem_per_thread = e->cuda_kernel.local_mem_per_thread;
+		dst->cuda_kernel.smem_executed = e->cuda_kernel.smem_executed;
+		dst->cuda_kernel.regs_per_thread = e->cuda_kernel.regs_per_thread;
+		dst->cuda_kernel.shmem_limit_config = e->cuda_kernel.shmem_limit_config;
+		dst->cuda_kernel.channel_type = e->cuda_kernel.channel_type;
+		dst->cuda_kernel.channel_id = e->cuda_kernel.channel_id;
+		dst->cuda_kernel.graph_id = e->cuda_kernel.graph_id;
+		dst->cuda_kernel.graph_node_id = e->cuda_kernel.graph_node_id;
+		dst->cuda_kernel.cluster_x = e->cuda_kernel.cluster_x;
+		dst->cuda_kernel.cluster_y = e->cuda_kernel.cluster_y;
+		dst->cuda_kernel.cluster_z = e->cuda_kernel.cluster_z;
 		break;
 
 	case WCK_CUDA_MEMCPY:

@@ -730,6 +730,26 @@ the host process that owns the GPU context, not a thread running on the CPU.
 | `block`     | array of int | Block dimensions `[x, y, z]`         |
 | `corr_id`   | int          | Correlation ID (links to host API)   |
 
+Launch attributes, present unless `-e no-cuda-kernel-attrs` (and absent in
+data captured by older wprof versions):
+
+| Field                  | Type         | Description                                                         |
+|------------------------|--------------|---------------------------------------------------------------------|
+| `regs_per_thread`      | int          | Registers per thread                                                |
+| `static_smem`          | int          | Static shared memory per block, bytes                               |
+| `dynamic_smem`         | int          | Dynamic shared memory per block, bytes                              |
+| `local_mem_per_thread` | int          | Local memory per thread, bytes                                      |
+| `smem_carveout`        | int          | Per-SM shared memory carveout the kernel ran with, bytes (0: unknown) |
+| `shmem_limit`          | string       | Per-block shared memory limit: `"default"` or `"optin"`              |
+| `graph_id`             | int          | CUDA graph ID (0 if not launched from a CUDA graph)                 |
+| `graph_node_id`        | int          | CUDA graph node ID (0 if not launched from a CUDA graph)            |
+| `channel_id`           | int          | Hardware channel (queue) the kernel was submitted to                |
+| `channel_type`         | string       | `"compute"`, `"async_memcpy"`, or `"unknown"`                       |
+| `cluster`              | array of int | *(optional)* Thread block cluster dimensions `[x, y, z]`            |
+
+`graph_id`, `graph_node_id`, `channel_*`, `shmem_limit` and `cluster` need
+CUPTI from CUDA 12.0 or newer, otherwise they are 0/`"unknown"`/`"default"`.
+
 ```json
 {
   "ts": 1.000250000,
@@ -742,7 +762,17 @@ the host process that owns the GPU context, not a thread running on the CPU.
   "stream_id": 7,
   "grid": [256, 1, 1],
   "block": [128, 1, 1],
-  "corr_id": 500
+  "corr_id": 500,
+  "regs_per_thread": 32,
+  "static_smem": 0,
+  "dynamic_smem": 0,
+  "local_mem_per_thread": 0,
+  "smem_carveout": 32768,
+  "shmem_limit": "default",
+  "graph_id": 0,
+  "graph_node_id": 0,
+  "channel_id": 3,
+  "channel_type": "compute"
 }
 ```
 

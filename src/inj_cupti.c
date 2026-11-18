@@ -135,6 +135,7 @@ static u64 gpu_to_cpu_time_ns(u64 gpu_ts)
 	return gpu_ts + gpu_to_cpu_time_delta_ns;
 }
 
+static bool cupti_has_kernel9;
 static u32 cupti_version;
 
 /* ==================== CUDA device properties ==================== */
@@ -281,10 +282,13 @@ void cupti_fill_dev_info(struct wcuda_data_hdr *hdr)
 
 static void detect_cupti_version(void)
 {
-	if (cupti_get_version(&cupti_version) != CUPTI_SUCCESS)
+	if (cupti_get_version(&cupti_version) != CUPTI_SUCCESS) {
 		elog("FAILED to get CUPTI version!");
-	else
-		log("CUPTI version:%u\n", cupti_version);
+		return;
+	}
+	log("CUPTI version:%u\n", cupti_version);
+
+	cupti_has_kernel9 = cupti_version >= CUPTI_API_VERSION_KERNEL9;
 }
 
 static void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_num_records)
@@ -331,6 +335,7 @@ static int handle_cupti_record(CUpti_Activity *rec)
 	case CUPTI_ACTIVITY_KIND_KERNEL:
 	case CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL: {
 		CUpti_ActivityKernel4 *r = (CUpti_ActivityKernel4 *)rec;
+		CUpti_ActivityKernel9 *r9 = cupti_has_kernel9 ? (CUpti_ActivityKernel9 *)rec : NULL;
 
 		u64 start_ts = gpu_to_cpu_time_ns(r->start);
 		u64 end_ts = gpu_to_cpu_time_ns(r->end);
@@ -355,8 +360,23 @@ static int handle_cupti_record(CUpti_Activity *rec)
 				.block_x = r->blockX,
 				.block_y = r->blockY,
 				.block_z = r->blockZ,
+				.static_smem = r->staticSharedMemory,
+				.dynamic_smem = r->dynamicSharedMemory,
+				.local_mem_per_thread = r->localMemoryPerThread,
+				.smem_executed = r->sharedMemoryExecuted,
+				.regs_per_thread = r->registersPerThread,
 			},
 		};
+		if (r9) {
+			e.cuda_kernel.shmem_limit_config = r9->shmemLimitConfig;
+			e.cuda_kernel.channel_type = r9->channelType;
+			e.cuda_kernel.channel_id = r9->channelID;
+			e.cuda_kernel.graph_id = r9->graphId;
+			e.cuda_kernel.graph_node_id = r9->graphNodeId;
+			e.cuda_kernel.cluster_x = r9->clusterX;
+			e.cuda_kernel.cluster_y = r9->clusterY;
+			e.cuda_kernel.cluster_z = r9->clusterZ;
+		}
 		return cuda_dump_event(&e);
 	}
 	case CUPTI_ACTIVITY_KIND_MEMCPY: {

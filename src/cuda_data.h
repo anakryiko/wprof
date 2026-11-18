@@ -94,6 +94,19 @@ enum wcuda_object_kind {
 	WCUDA_OBJ_STREAM = 5,
 };
 
+/* mirrors CUpti_ChannelType */
+enum wcuda_channel_type {
+	WCUDA_CHANNEL_INVALID = 0,
+	WCUDA_CHANNEL_COMPUTE = 1,
+	WCUDA_CHANNEL_ASYNC_MEMCPY = 2,
+};
+
+/* mirrors CUpti_FuncShmemLimitConfig */
+enum wcuda_shmem_limit {
+	WCUDA_SHMEM_LIMIT_DEFAULT = 0,
+	WCUDA_SHMEM_LIMIT_OPTIN = 1,
+};
+
 /* true when attribution uses the dcs union arm (device/context/stream) */
 static inline bool wcuda_obj_is_dcs(u8 object_kind)
 {
@@ -120,6 +133,18 @@ struct wcuda_event {
 			u32 stream_id;
 			u32 grid_x, grid_y, grid_z;
 			u32 block_x, block_y, block_z;
+			u32 static_smem;
+			u32 dynamic_smem;
+			u32 local_mem_per_thread;
+			u32 smem_executed;	/* per-SM shared memory carveout the kernel ran with */
+			u16 regs_per_thread;
+			/* zeroed if CUPTI predates CUpti_ActivityKernel9 */
+			u8 shmem_limit_config;	/* enum wcuda_shmem_limit */
+			u8 channel_type;	/* enum wcuda_channel_type */
+			u32 channel_id;
+			u32 graph_id;
+			u64 graph_node_id;
+			u32 cluster_x, cluster_y, cluster_z;
 		} cuda_kernel;
 		struct wcuda_cuda_memcpy {
 			u64 end_ts;

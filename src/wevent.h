@@ -210,6 +210,22 @@ struct wevent {
 			u32 stream_id;
 			u32 grid_x, grid_y, grid_z;
 			u32 block_x, block_y, block_z;
+			/*
+			 * Optional tail (see wevent_cuda_kernel_has_attrs()), absent
+			 * in older data dumps.
+			 */
+			u32 static_smem;
+			u32 dynamic_smem;
+			u32 local_mem_per_thread;
+			u32 smem_executed;	/* per-SM shared memory carveout the kernel ran with */
+			u16 regs_per_thread;
+			/* zeroed if CUPTI predates CUpti_ActivityKernel9 */
+			u8 shmem_limit_config;	/* enum wcuda_shmem_limit */
+			u8 channel_type;	/* enum wcuda_channel_type */
+			u32 channel_id;
+			u32 graph_id;
+			u64 graph_node_id;
+			u32 cluster_x, cluster_y, cluster_z;
 		} cuda_kernel;
 
 		struct wevent_cuda_memcpy {
@@ -299,6 +315,13 @@ static inline bool wevent_pytorch_has_seq(const struct wevent *e)
 	return e->sz >= WEVENT_RF_SEQ_SZ;
 }
 
+#define WEVENT_CUDA_KERNEL_BASE_SZ offsetofend(struct wevent, cuda_kernel.block_z)
+
+static inline bool wevent_cuda_kernel_has_attrs(const struct wevent *e)
+{
+	return e->sz >= offsetofend(struct wevent, cuda_kernel.cluster_z);
+}
+
 /* task->prio narrowed to u8 on the wire, where 0xff stands in for SCHED_DEADLINE's -1 */
 static inline int wevent_prio(u8 prio)
 {
@@ -330,7 +353,8 @@ static inline size_t wevent_fixed_sz(const struct wevent *e)
 	case EV_REQ_EVENT:	return WEVENT_SZ(req);
 	case EV_REQ_TASK_EVENT:	return WEVENT_SZ(req_task);
 	case EV_SCX_DSQ_END:	return WEVENT_SZ(scx_dsq);
-	case EV_CUDA_KERNEL:	return WEVENT_SZ(cuda_kernel);
+	case EV_CUDA_KERNEL:	return wevent_cuda_kernel_has_attrs(e) ? WEVENT_SZ(cuda_kernel)
+									: WEVENT_CUDA_KERNEL_BASE_SZ;
 	case EV_CUDA_MEMCPY:	return WEVENT_SZ(cuda_memcpy);
 	case EV_CUDA_MEMSET:	return WEVENT_SZ(cuda_memset);
 	case EV_CUDA_SYNC:	return WEVENT_SZ(cuda_sync);

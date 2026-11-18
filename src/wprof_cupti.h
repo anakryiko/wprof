@@ -153,6 +153,47 @@ typedef struct CUPTI_PACKED_ALIGNMENT {
 	uint32_t sharedMemoryExecuted;
 } CUpti_ActivityKernel4;
 
+typedef enum {
+	CUPTI_FUNC_SHMEM_LIMIT_DEFAULT = 0,
+	CUPTI_FUNC_SHMEM_LIMIT_OPTIN = 1,
+} CUpti_FuncShmemLimitConfig;
+
+typedef enum {
+	CUPTI_CHANNEL_TYPE_INVALID = 0,
+	CUPTI_CHANNEL_TYPE_COMPUTE = 1,
+	CUPTI_CHANNEL_TYPE_ASYNC_MEMCPY = 2,
+} CUpti_ChannelType;
+
+/*
+ * Kernel records are append-only across versions and CUPTI always emits the
+ * newest one it knows, so Kernel9 is a prefix of what any CUPTI from CUDA 12.0
+ * (CUPTI_API_VERSION_KERNEL9) onwards hands out, and CUpti_ActivityKernel4 is
+ * a prefix of this one.
+ */
+#define CUPTI_API_VERSION_KERNEL9 19
+
+typedef struct CUPTI_PACKED_ALIGNMENT {
+	CUpti_ActivityKernel4 k4;
+
+	uint64_t graphNodeId;
+	CUpti_FuncShmemLimitConfig shmemLimitConfig;
+	uint32_t graphId;
+	void *pAccessPolicyWindow;
+	uint32_t channelID;
+	CUpti_ChannelType channelType;
+	uint32_t clusterX;
+	uint32_t clusterY;
+	uint32_t clusterZ;
+	uint32_t clusterSchedulingPolicy;
+	uint64_t localMemoryTotal_v2;
+	uint32_t maxPotentialClusterSize;
+	uint32_t maxActiveClusters;
+} CUpti_ActivityKernel9;
+
+_Static_assert(sizeof(CUpti_ActivityKernel4) == 144, "CUpti_ActivityKernel4 layout");
+_Static_assert(offsetof(CUpti_ActivityKernel9, graphId) == 156, "CUpti_ActivityKernel9 layout");
+_Static_assert(sizeof(CUpti_ActivityKernel9) == 208, "CUpti_ActivityKernel9 layout");
+
 typedef struct CUPTI_PACKED_ALIGNMENT {
 	CUpti_ActivityKind kind;
 
