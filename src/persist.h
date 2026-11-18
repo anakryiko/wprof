@@ -39,6 +39,8 @@ struct persist_state {
 	struct hashmap *thread_states;	/* host TID -> per-thread persist state (task_id + cuda corr/stack) */
 	struct hashmap *rf_tasks;	/* (host_pid, RecordFunction thread id) -> task_id */
 	struct hashmap *rf_fwds;	/* (task_id, seq_nr) -> offset of the latest forward op */
+	struct hashmap *rf_comms;	/* task_id -> op args stroff of its open record_param_comms */
+	struct hashmap *comms_corrs;	/* (host_pid, CUDA corr_id) -> op args stroff of the launching collective */
 	u64 *rf_link_offs;		/* linked forward ops, to be flagged once written out */
 	int rf_link_cnt, rf_link_cap;
 };

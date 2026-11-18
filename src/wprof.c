@@ -94,6 +94,8 @@ const struct capture_feature capture_features[] = {
 	 offsetof(struct env, capture_pytorch), CFG_CAPTURE_PYTORCH},
 	{"PyTorch op input shapes", "PyTorch shapes:", "capture_torch_shapes", DEFAULT_CAPTURE_TORCH_SHAPES,
 	 offsetof(struct env, capture_torch_shapes), CFG_CAPTURE_TORCH_SHAPES},
+	{"PyTorch collectives metadata", "PyTorch comms:", "capture_torch_comms", DEFAULT_CAPTURE_TORCH_COMMS,
+	 offsetof(struct env, capture_torch_comms), CFG_CAPTURE_TORCH_COMMS},
 	{"user-defined tracing", "Utrace:", "capture_utrace", DEFAULT_CAPTURE_UTRACE,
 	 offsetof(struct env, capture_utrace), CFG_CAPTURE_UTRACE},
 	{"softirqs", "Softirqs:", "capture_softirq", DEFAULT_CAPTURE_SOFTIRQ,
@@ -2959,8 +2961,8 @@ int main(int argc, char **argv)
 	if (err)
 		goto cleanup;
 
-	if (env.capture_torch_shapes == TRUE && env.capture_pytorch != TRUE) {
-		eprintf("-f torch-shapes requires PyTorch tracing; add -f py-torch!\n");
+	if ((env.capture_torch_shapes == TRUE || env.capture_torch_comms == TRUE) && env.capture_pytorch != TRUE) {
+		eprintf("-f torch-shapes and -f torch-comms require PyTorch tracing; add -f py-torch!\n");
 		err = -EINVAL;
 		goto cleanup;
 	}

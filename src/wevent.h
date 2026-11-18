@@ -226,6 +226,8 @@ struct wevent {
 			u32 graph_id;
 			u64 graph_node_id;
 			u32 cluster_x, cluster_y, cluster_z;
+			/* op args of the record_param_comms the kernel was launched from, if any */
+			u32 comms_stroff;
 		} cuda_kernel;
 
 		struct wevent_cuda_memcpy {
@@ -333,6 +335,11 @@ static inline bool wevent_pytorch_has_args(const struct wevent *e)
 static inline bool wevent_cuda_kernel_has_attrs(const struct wevent *e)
 {
 	return e->sz >= offsetofend(struct wevent, cuda_kernel.cluster_z);
+}
+
+static inline u32 wevent_cuda_kernel_comms(const struct wevent *e)
+{
+	return e->sz >= offsetofend(struct wevent, cuda_kernel.comms_stroff) ? e->cuda_kernel.comms_stroff : 0;
 }
 
 /* task->prio narrowed to u8 on the wire, where 0xff stands in for SCHED_DEADLINE's -1 */

@@ -38,6 +38,7 @@
 #define DEFAULT_CAPTURE_PYTRACE FALSE
 #define DEFAULT_CAPTURE_TORCH_PROFILER FALSE
 #define DEFAULT_CAPTURE_TORCH_SHAPES FALSE
+#define DEFAULT_CAPTURE_TORCH_COMMS FALSE
 #define DEFAULT_CAPTURE_UTRACE FALSE
 #define DEFAULT_CAPTURE_SOFTIRQ TRUE
 #define DEFAULT_CAPTURE_HARDIRQ TRUE
@@ -218,6 +219,7 @@ struct env {
 	enum tristate capture_pytrace;
 	enum tristate capture_pytorch;
 	enum tristate capture_torch_shapes;
+	enum tristate capture_torch_comms;
 	enum tristate capture_utrace;
 	enum tristate capture_softirq;
 	enum tristate capture_hardirq;

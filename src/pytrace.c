@@ -67,7 +67,12 @@ static int torch_resolve_symbols(int pid, unsigned long *sym_addrs)
 		last_dev = curr_dev;
 
 		if (elf_resolve_syms(pid, vma->vma_start, vma->vma_end, vma->vma_offset,
-				     STT_FUNC, pytorch_sym_names, PYTORCH_SYM_CNT, sym_addrs) == 0) {
+				     STT_FUNC, pytorch_sym_names, PYTORCH_REQ_SYM_CNT, sym_addrs) == 0) {
+			/* optional symbols: take whatever resolves */
+			(void)elf_resolve_syms(pid, vma->vma_start, vma->vma_end, vma->vma_offset, STT_FUNC,
+					       pytorch_sym_names + PYTORCH_REQ_SYM_CNT,
+					       PYTORCH_SYM_CNT - PYTORCH_REQ_SYM_CNT,
+					       sym_addrs + PYTORCH_REQ_SYM_CNT);
 			for (int i = 0; i < PYTORCH_SYM_CNT; i++)
 				dlogf(DISCOVERY, 1, "  %s: addr=0x%lx\n", pytorch_sym_names[i], sym_addrs[i]);
 			return 0;

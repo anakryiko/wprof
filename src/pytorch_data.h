@@ -19,11 +19,12 @@ enum wpytorch_what {
 /* injection setup flags (inj_msg_pytorch_setup.flags) */
 enum wpytorch_setup_flags {
 	WPYTORCH_CAPTURE_SHAPES = 0x1,	/* op input shapes/dtypes/strides/scalars */
+	WPYTORCH_CAPTURE_COMMS  = 0x2,	/* record_param_comms collective metadata */
 };
 
 /*
  * Op args, interned as one string: "key<KV_SEP>value<SEP>key<KV_SEP>value...".
- * Keys follow Kineto's ("Input Dims", ...); values are JSON
+ * Keys follow Kineto's ("Input Dims", "Collective name", ...); values are JSON
  * (strings quoted, lists as arrays).
  */
 #define WPYTORCH_ARGS_KV_SEP '\x1f'

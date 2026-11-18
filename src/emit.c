@@ -4377,6 +4377,22 @@ static void emit_op_args(struct worker_state *w, const char *args)
 	}
 }
 
+/* op arg values come from PyTorch for collectives, so don't trust them to be valid JSON */
+static bool is_json_value(const char *v)
+{
+	size_t len = strlen(v);
+	char *end;
+
+	if (len == 0)
+		return false;
+	if ((v[0] == '"' && v[len - 1] == '"' && len >= 2) || (v[0] == '[' && v[len - 1] == ']'))
+		return true;
+	if (strcmp(v, "true") == 0 || strcmp(v, "false") == 0 || strcmp(v, "null") == 0)
+		return true;
+	(void)strtod(v, &end);
+	return *end == '\0' && v[len - 1] != '.';
+}
+
 static void emit_op_args_json(struct json_state *j, const char *obj_key, const char *args)
 {
 	char *p = op_args_copy(args), *val;
@@ -4384,8 +4400,12 @@ static void emit_op_args_json(struct json_state *j, const char *obj_key, const c
 
 	json_subobj_start(j, obj_key);
 	while (op_args_next(&p, &key, &val)) {
-		json_key(j, key);
-		json_write(j, val, strlen(val));
+		if (is_json_value(val)) {
+			json_key(j, key);
+			json_write(j, val, strlen(val));
+		} else {
+			json_kv_str(j, key, val);
+		}
 	}
 	json_obj_end(j);
 }
@@ -4470,6 +4490,8 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 			if (env.emit_cuda_occupancy)
 				emit_cuda_kernel_occupancy(task.pid, cu);
 		}
+		if (wevent_cuda_kernel_comms(e))
+			emit_op_args(w, wevent_str(hdr, cu->comms_stroff));
 
 		emit_flow_id2(FLOW_CUDA, task.pid, cu->corr_id);
 	}
@@ -4546,6 +4568,8 @@ static void emit_cuda_kernel_json(struct worker_state *w, const struct wevent *e
 			json_obj_end(j);
 		}
 	}
+	if (wevent_cuda_kernel_comms(e))
+		emit_op_args_json(j, "comms", wevent_str(w->dump_hdr, cu->comms_stroff));
 	json_obj_end(j);
 }
 

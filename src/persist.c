@@ -11,6 +11,7 @@
 #include "utils.h"
 #include "pmu.h"
 #include "cuda_data.h"
+#include "wprof_cupti.h"
 #include "pytrace_data.h"
 #include "pytorch_data.h"
 #include "utrace_cfg.h"
@@ -75,6 +76,8 @@ int persist_state_init(struct persist_state *ps, int pmu_cnt)
 	ps->thread_states = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
 	ps->rf_tasks = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
 	ps->rf_fwds = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
+	ps->rf_comms = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
+	ps->comms_corrs = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
 
 	return 0;
 }
@@ -108,6 +111,8 @@ void persist_state_free(struct persist_state *ps)
 	}
 	hashmap__free(ps->rf_tasks);
 	hashmap__free(ps->rf_fwds);
+	hashmap__free(ps->rf_comms);
+	hashmap__free(ps->comms_corrs);
 	free(ps->rf_link_offs);
 }
 
@@ -663,6 +668,39 @@ static void fill_cuda_wevent_hdr(struct wevent *dst, const struct wcuda_event *e
 	dst->ts = e->ts;
 }
 
+static bool is_kernel_launch(u8 api_kind, u32 cbid)
+{
+	if (api_kind == WCUDA_CUDA_API_RUNTIME) {
+		switch (cbid) {
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_v9000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_ptsz_v9000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernelMultiDevice_v9000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_v11060:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_ptsz_v11060:
+			return true;
+		}
+	} else if (api_kind == WCUDA_CUDA_API_DRIVER) {
+		switch (cbid) {
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernelMultiDevice:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz:
+			return true;
+		}
+	}
+	return false;
+}
+
+static long comms_corr_key(int host_pid, u32 corr_id)
+{
+	return ((u64)host_pid << 32) | corr_id;
+}
+
 int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, struct wevent *dst,
 		       int host_pid, const char *proc_name, const char *cuda_strs)
 {
@@ -680,6 +718,14 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_api.ret_val = e->cuda_api.ret_val;
 		dst->cuda_api.cuda_stack_id = 0;
 		dst->cuda_api.kind = e->cuda_api.kind;
+
+		if (is_kernel_launch(e->cuda_api.kind, e->cuda_api.cbid)) {
+			long comms_stroff;
+
+			if (hashmap__find(ps->rf_comms, ti->task_id, &comms_stroff))
+				hashmap__set(ps->comms_corrs, comms_corr_key(host_pid, e->cuda_api.corr_id),
+					     comms_stroff, NULL, NULL);
+		}
 
 		/* Look up cuda_stack_id by resolved host TID, coming from EV_CALL_STACK */
 		if (ti->host_tid > 0) {
@@ -729,6 +775,14 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_kernel.cluster_x = e->cuda_kernel.cluster_x;
 		dst->cuda_kernel.cluster_y = e->cuda_kernel.cluster_y;
 		dst->cuda_kernel.cluster_z = e->cuda_kernel.cluster_z;
+		dst->cuda_kernel.comms_stroff = 0;
+		{
+			long comms_stroff;
+
+			if (hashmap__delete(ps->comms_corrs, comms_corr_key(host_pid, e->cuda_kernel.corr_id),
+					    NULL, &comms_stroff))
+				dst->cuda_kernel.comms_stroff = comms_stroff;
+		}
 		break;
 
 	case WCK_CUDA_MEMCPY:
@@ -894,6 +948,11 @@ static bool persist_rf_seq(struct persist_state *ps, const struct wpytorch_event
 	return true;
 }
 
+static bool is_comms_op(const struct wpytorch_event *e, const char *strs)
+{
+	return e->name_off && strcmp(strs + e->name_off, "record_param_comms") == 0;
+}
+
 /* off is where dst will be written, relative to the start of events */
 int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event *e, struct wevent *dst,
 			  u64 off, int host_pid, int ns_pid, const char *proc_name, const char *strs,
@@ -921,6 +980,13 @@ int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event 
 		}
 		dst->rf.args_stroff = persist_stroff(ps, args_strs + wpytorch_args_off(e));
 		dst->sz = WEVENT_RF_ARGS_SZ;
+
+		/* kernels launched from within a collective get its metadata, see persist_cuda_event() */
+		if (ti->task_id && is_comms_op(e, strs))
+			hashmap__set(ps->rf_comms, ti->task_id, dst->rf.args_stroff, NULL, NULL);
+	} else if (e->what == WPYTORCH_EXIT && hashmap__find(ps->rf_comms, ti->task_id, NULL) &&
+		   is_comms_op(e, strs)) {
+		hashmap__delete(ps->rf_comms, ti->task_id, NULL, NULL);
 	}
 
 	return dst->sz;

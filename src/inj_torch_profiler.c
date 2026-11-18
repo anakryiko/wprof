@@ -96,7 +96,7 @@ static bool rf_active;
  */
 static struct strcache torch_name_cache;
 
-/* ==================== Op args: input shapes ====================
+/* ==================== Op args: input shapes and collectives ====================
  *
  * Op args are rendered into one string (see WPYTORCH_ARGS_SEP) mirroring
  * Kineto's cpu_op args, interned into their own pool (torch_args_strs).
@@ -107,6 +107,7 @@ static struct strcache torch_name_cache;
 static u32 torch_flags;			/* enum wpytorch_setup_flags */
 static struct strset *torch_args_strs;
 static struct strcache torch_args_cache;
+static u32 comms_name_off;		/* "record_param_comms" in torch_respool_strs */
 
 struct args_buf {
 	char *buf;
@@ -157,6 +158,128 @@ static void ab_key(struct args_buf *b, const char *key)
 		ab_putc(b, WPYTORCH_ARGS_SEP);
 	ab_puts(b, key);
 	ab_putc(b, WPYTORCH_ARGS_KV_SEP);
+}
+
+/* ---- record_param_comms metadata, via PyTorch's own saveNcclMeta() ---- */
+
+/* torch::profiler::impl::SaveNcclMetaConfig */
+struct save_nccl_meta_cfg {
+	bool truncate;
+	bool introspect_metadata;
+	bool introspect_inputs;
+	bool introspect_outputs;
+};
+
+/* libstdc++ (cxx11 ABI) std::string */
+struct cxx_string {
+	char *ptr;
+	size_t len;
+	union {
+		char local[16];
+		size_t cap;
+	};
+};
+
+/* libstdc++ std::unordered_map<std::string, std::string> node and table */
+struct cxx_hash_node {
+	struct cxx_hash_node *next;
+	struct cxx_string key;
+	struct cxx_string val;
+	/* cached hash code follows */
+};
+
+struct cxx_hashtable {
+	void **buckets;
+	size_t bucket_cnt;
+	struct cxx_hash_node *first;	/* _M_before_begin._M_nxt */
+	size_t elem_cnt;
+	float max_load_factor;		/* _M_rehash_policy */
+	size_t next_resize;
+	void *single_bucket;
+};
+
+static void *save_nccl_meta;		/* returns cxx_hashtable by value (sret) */
+static void (*cxx_delete)(void *p);	/* operator delete(void *) */
+
+/*
+ * Call a C++ function returning a non-trivial class by value with two pointer
+ * args: fn(&ret, a0, a1). The return slot pointer goes in rdi on x86_64, but in
+ * the dedicated x8 register on aarch64.
+ */
+void *call_sret2(void *fn, void *ret, const void *a0, const void *a1);
+#if defined(__aarch64__)
+__asm__(
+	".pushsection .text\n"
+	".globl call_sret2\n"
+	".hidden call_sret2\n"
+	".type call_sret2, %function\n"
+"call_sret2:\n"
+	"mov x9, x0\n"
+	"mov x8, x1\n"
+	"mov x0, x2\n"
+	"mov x1, x3\n"
+	"br x9\n"
+	".size call_sret2, .-call_sret2\n"
+	".popsection\n"
+);
+#elif defined(__x86_64__)
+__asm__(
+	".pushsection .text\n"
+	".globl call_sret2\n"
+	".hidden call_sret2\n"
+	".type call_sret2, @function\n"
+"call_sret2:\n"
+	"mov %rdi, %rax\n"
+	"mov %rsi, %rdi\n"
+	"mov %rdx, %rsi\n"
+	"mov %rcx, %rdx\n"
+	"jmp *%rax\n"
+	".size call_sret2, .-call_sret2\n"
+	".popsection\n"
+);
+#endif
+
+static void cxx_string_free(struct cxx_string *s)
+{
+	if (s->ptr != s->local)
+		cxx_delete(s->ptr);
+}
+
+static int cmp_hash_node_keys(const void *a, const void *b)
+{
+	const struct cxx_hash_node *na = *(const struct cxx_hash_node **)a;
+	const struct cxx_hash_node *nb = *(const struct cxx_hash_node **)b;
+
+	return strcmp(na->key.ptr, nb->key.ptr);
+}
+
+/* Values come out of saveNcclMeta() as JSON already (strings quoted), keys as Kineto's. */
+static void append_comms_args(struct args_buf *b, const void *record_fn)
+{
+	struct save_nccl_meta_cfg cfg = { .truncate = true, .introspect_metadata = true };
+	struct cxx_hash_node *nodes[64], *n, *next;
+	struct cxx_hashtable ht;
+	int cnt = 0;
+
+	memset(&ht, 0, sizeof(ht));
+	call_sret2(save_nccl_meta, &ht, record_fn, &cfg);
+
+	for (n = ht.first; n && cnt < ARRAY_SIZE(nodes); n = n->next)
+		nodes[cnt++] = n;
+	qsort(nodes, cnt, sizeof(nodes[0]), cmp_hash_node_keys);
+	for (int i = 0; i < cnt; i++) {
+		ab_key(b, nodes[i]->key.ptr);
+		ab_putn(b, nodes[i]->val.ptr, nodes[i]->val.len);
+	}
+
+	for (n = ht.first; n; n = next) {
+		next = n->next;
+		cxx_string_free(&n->key);
+		cxx_string_free(&n->val);
+		cxx_delete(n);
+	}
+	if (ht.buckets && ht.buckets != &ht.single_bucket)
+		cxx_delete(ht.buckets);
 }
 
 /* ---- op input shapes, read straight out of c10::IValue / c10::TensorImpl ----
@@ -541,16 +664,36 @@ static void append_shapes_args(struct args_buf *b, const void *record_fn)
 }
 
 /* Render and intern op args, if any are captured for this op; 0 if none. */
-static u32 rf_collect_args(const void *record_fn)
+static u32 rf_collect_args(const void *record_fn, u32 name_off)
 {
 	struct args_buf b = { .buf = args_tls_buf };
+	bool comms = false;
+	int off;
 
-	if (torch_flags & WPYTORCH_CAPTURE_SHAPES)
+	if ((torch_flags & WPYTORCH_CAPTURE_COMMS) && name_off == comms_name_off && save_nccl_meta) {
+		append_comms_args(&b, record_fn);
+		comms = true;
+	}
+	if (torch_flags & WPYTORCH_CAPTURE_SHAPES) {
+		size_t len = b.len;
+
 		append_shapes_args(&b, record_fn);
+		if (b.overflow) {
+			b.len = len;
+			b.overflow = false;
+		}
+	}
 	if (b.len == 0 || b.overflow)
 		return 0;
 	b.buf[b.len] = '\0';
 
+	/* collective metadata is unique per call (sequence number), keep it out of the cache */
+	if (comms) {
+		pthread_mutex_lock(&torch_lock);
+		off = strset__add_str(torch_args_strs, b.buf);
+		pthread_mutex_unlock(&torch_lock);
+		return off < 0 ? 0 : off;
+	}
 	return strcache_intern(&torch_args_cache, b.buf);
 }
 
@@ -603,7 +746,7 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 		ev->rf_tid = fwd_tid ? -(s16)fwd_tid : (s16)*(const u64 *)(record_fn + RF_OFF_THREAD_ID);
 	}
 
-	u32 args_off = torch_flags ? rf_collect_args(record_fn) : 0;
+	u32 args_off = torch_flags ? rf_collect_args(record_fn, name_off) : 0;
 	if (args_off) {
 		ev->what = ev->what == WPYTORCH_ENTRY_SEQ ? WPYTORCH_ENTRY_SEQ_ARGS : WPYTORCH_ENTRY_ARGS;
 		*wpytorch_args_off_ptr(ev) = args_off;
@@ -937,6 +1080,7 @@ static void **torch_resolve_syms[PYTORCH_SYM_CNT] = {
 	(void **)&rf_add_global_callback,
 	(void **)&rf_remove_callback,
 	(void **)&rf_name,
+	(void **)&save_nccl_meta,
 };
 
 /* ==================== Dump file management ==================== */
@@ -985,7 +1129,19 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 	}
 
 	torch_flags = flags;
-	vlog("PyTorch op args capture:%s\n", torch_flags & WPYTORCH_CAPTURE_SHAPES ? " shapes" : "");
+	if ((torch_flags & WPYTORCH_CAPTURE_COMMS) && !save_nccl_meta) {
+		elog("PyTorch has no (cxx11 ABI) saveNcclMeta(), can't capture collectives metadata\n");
+		torch_flags &= ~WPYTORCH_CAPTURE_COMMS;
+	}
+	/*
+	 * Python loads extensions RTLD_LOCAL, so libstdc++ usually isn't in the
+	 * global scope. Its operator delete is just free(), and allocators that
+	 * replace operator new/delete (jemalloc, tcmalloc) replace malloc/free too.
+	 */
+	cxx_delete = dlsym(RTLD_DEFAULT, "_ZdlPv") ?: free;
+	vlog("PyTorch op args capture:%s%s\n",
+	     torch_flags & WPYTORCH_CAPTURE_SHAPES ? " shapes" : "",
+	     torch_flags & WPYTORCH_CAPTURE_COMMS ? " comms" : "");
 
 	err = chunker_init(&torch_chunker, events_fd, INJ_FEAT_PYTORCH, TORCH_DUMP_BUF_SZ);
 	if (err)
@@ -1006,6 +1162,7 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 	pthread_mutex_init(&torch_lock, NULL);
 	strcache_init(&torch_name_cache, torch_respool_strs, &torch_lock);
 	strcache_init(&torch_args_cache, torch_args_strs, &torch_lock);
+	comms_name_off = strcache_intern(&torch_name_cache, "record_param_comms");
 
 	/*
 	 * The event fd is tracked by chunker_init; track the resource pool too, before

@@ -36,13 +36,17 @@ static const char *pytrace_sym_names[PYTRACE_SYM_CNT] = {
 	"PyEval_SetProfileAllThreads",
 };
 
-#define PYTORCH_SYM_CNT 3		/* must match ARRAY_SIZE(torch_resolve_syms) in inj_torch_profiler.c */
+#define PYTORCH_SYM_CNT 4		/* must match ARRAY_SIZE(torch_resolve_syms) in inj_torch_profiler.c */
+#define PYTORCH_REQ_SYM_CNT 3		/* the rest are optional, resolved from the same library */
 
 __attribute__((unused))
 static const char *pytorch_sym_names[PYTORCH_SYM_CNT] = {
 	"_ZN2at17addGlobalCallbackENS_22RecordFunctionCallbackE",	/* at::addGlobalCallback */
 	"_ZN2at14removeCallbackEm",					/* at::removeCallback */
 	"_ZNK2at14RecordFunction4nameEv",				/* at::RecordFunction::name */
+	/* optional */
+	/* torch::profiler::impl::saveNcclMeta(const at::RecordFunction &, const SaveNcclMetaConfig &), cxx11 ABI */
+	"_ZN5torch8profiler4impl12saveNcclMetaB5cxx11ERKN2at14RecordFunctionERKNS1_18SaveNcclMetaConfigE",
 };
 
 #define LIBWPROFINJ_SETUP_SYM __libwprof_inj_setup
@@ -120,7 +124,7 @@ struct inj_run_ctx {
 	/* pytorch (RecordFunction) stats */
 	long pytorch_event_cnt;		/* captured events */
 	long pytorch_byte_sz;		/* captured event bytes */
-	long pytorch_args_cnt;		/* events with op args (shapes) */
+	long pytorch_args_cnt;		/* events with op args (shapes/comms) */
 };
 
 /*

@@ -44,6 +44,7 @@ The first line contains session metadata. Example:
   "capture_pytrace": false,
   "capture_pytorch": false,
   "capture_torch_shapes": false,
+  "capture_torch_comms": false,
   "capture_utrace": false,
   "capture_softirq": true,
   "capture_hardirq": true,
@@ -73,6 +74,7 @@ The first line contains session metadata. Example:
 | `capture_pytrace`   | bool            | Whether Python function tracing was captured                           |
 | `capture_pytorch`   | bool            | Whether PyTorch RecordFunction tracing was captured                    |
 | `capture_torch_shapes` | bool         | Whether PyTorch op input shapes were captured (`-f torch-shapes`)      |
+| `capture_torch_comms` | bool          | Whether PyTorch collectives metadata was captured (`-f torch-comms`)   |
 | `capture_utrace`    | bool            | Whether user-defined tracing (utrace) was enabled                      |
 | `capture_softirq`   | bool            | Whether softirq events were captured                                   |
 | `capture_hardirq`   | bool            | Whether hardirq events were captured                                   |
@@ -752,6 +754,11 @@ data captured by older wprof versions):
 `graph_id`, `graph_node_id`, `channel_*`, `shmem_limit` and `cluster` need
 CUPTI from CUDA 12.0 or newer, otherwise they are 0/`"unknown"`/`"default"`.
 
+`comms` object, *(optional)*, with `-f torch-comms`: for kernels launched
+inside a PyTorch `record_param_comms` op (i.e. NCCL collectives), a copy of
+that op's `args` (see `pytorch_entry`), linking the GPU kernel to its
+collective's metadata.
+
 `occupancy` object, present unless `-e no-cuda-occupancy`, if the launch
 attributes and the device properties (see `cuda_devices` in the header) are
 known. It is theoretical occupancy, computed like CUDA's occupancy calculator
@@ -1009,7 +1016,7 @@ covering autograd threads and other C++ threads.
 | `seq`      | int    | Optional. Non-zero autograd sequence number, if the op has one   |
 | `fwd_task` | task   | Optional, backward ops only. Thread that ran the forward op      |
 | `linked`   | bool   | Optional. `true` on both ends of a forward/backward op link      |
-| `args`     | object | Optional. Op arguments, with `-f torch-shapes`                   |
+| `args`     | object | Optional. Op arguments, with `-f torch-shapes`/`-f torch-comms`  |
 
 A backward op (`fwd_task` set) corresponds to a forward op on `fwd_task`'s
 thread with the same `seq`. Several forward ops can share a `seq` (e.g.
@@ -1027,6 +1034,14 @@ Either end may be filtered out of the output, e.g. by time range.
 | `Input type`      | array | Per input, tensor dtype (e.g. `"float"`, `"c10::BFloat16"`), or `"Scalar"`, `"ScalarList"`, `"TensorList"`, `""` (other) |
 | `Input Strides`   | array | Per input, tensor strides, laid out like `Input Dims`                    |
 | `Concrete Inputs` | array | Per input, value of scalars and scalar lists as a string, `""` otherwise |
+
+With `-f torch-comms`, `record_param_comms` ops (collectives) also get the
+metadata PyTorch's profiler records for them, under the same keys as Kineto:
+`Collective name`, `dtype`, `In msg nelems`, `Out msg nelems`, `In split size`,
+`Out split size`, `Group size`, `Global rank start`, `Global rank stride`,
+`Process Group Name`, `Process Group Description`, `Process Group Ranks`,
+`Rank`, and, depending on the PyTorch version, `Seq` and others. Integers are
+JSON numbers, other values strings.
 
 ```json
 {
