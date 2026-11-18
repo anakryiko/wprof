@@ -13,6 +13,42 @@ struct wcuda_data_cfg {
 	int dummy;
 };
 
+/*
+ * CUDA device properties, as seen by one process (id is that process's CUDA
+ * ordinal, subject to CUDA_VISIBLE_DEVICES; uuid identifies the physical GPU).
+ * Field names follow cudaDeviceProp. Also persisted as is, see
+ * struct wprof_cuda_devices.
+ */
+struct wcuda_device {
+	u32 id;
+	u32 compute_major;
+	u32 compute_minor;
+	u32 num_sms;
+	u32 warp_size;
+	u32 max_threads_per_block;
+	u32 max_threads_per_sm;
+	u32 max_blocks_per_sm;
+	u32 regs_per_block;
+	u32 regs_per_sm;
+	u32 smem_per_block;
+	u32 smem_per_block_optin;
+	u32 smem_per_sm;
+	u32 reserved_smem_per_block;
+	u32 l2_cache_size;
+	u32 clock_rate_khz;
+	u32 mem_clock_rate_khz;
+	u32 mem_bus_width;
+	u32 pci_domain;
+	u32 pci_bus;
+	u32 pci_device;
+	u32 reserved;
+	u64 total_mem;
+	u8 uuid[16];
+	char name[256];
+} __attribute__((aligned(8)));
+
+#define WCUDA_MAX_DEVS 32
+
 struct wcuda_data_hdr {
 	char magic[6]; /* "WCUDA\0" */
 	u16 hdr_sz;
@@ -23,6 +59,12 @@ struct wcuda_data_hdr {
 	u64 sess_end_ns;
 	u64 strs_sz;		/* string pool immediately follows this header */
 	struct wcuda_data_cfg cfg;
+
+	u32 cupti_version;	/* cuptiGetVersion() */
+	u32 driver_version;	/* cuDriverGetVersion() */
+	u32 dev_cnt;		/* valid devs[] entries */
+	u32 reserved;
+	struct wcuda_device devs[WCUDA_MAX_DEVS];
 } __attribute__((aligned(8)));
 
 enum wcuda_event_kind {

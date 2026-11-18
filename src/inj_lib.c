@@ -622,6 +622,7 @@ int cuda_dump_finalize(void)
 	hdr.sess_end_ns = run_ctx->sess_end_ts;
 	hdr.strs_sz = strs_sz;
 	hdr.cfg.dummy = 0;
+	cupti_fill_dev_info(&hdr);
 
 	inj_untrack_dump_fd(fileno(cuda_respool_dump));
 

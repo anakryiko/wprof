@@ -128,7 +128,8 @@ const int emit_feature_cnt = ARRAY_SIZE(emit_features);
 /*
  * Render an extra param as the CLI option that produced it. -e options carry
  * their on/off value in the union; everything else carries an optional string
- * argument in stroff.
+ * argument in stroff. Captured data that no CLI option produced (e.g.
+ * WEXTRA_CUDA_DEVICES) renders as NULL; callers skip those kinds.
  */
 const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra_param *e)
 {
@@ -159,6 +160,7 @@ const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra
 	case WEXTRA_EMIT_REQ_EMBED:		return e->value ? "-e req-embed" : "-e no-req-embed";
 	case WEXTRA_EMIT_EMBED_STACKS:		return e->value ? "-e embed-stacks" : "-e no-embed-stacks";
 	case WEXTRA_EMIT_PY_COMBINE:		return e->value ? "-e py-combine" : "-e no-py-combine";
+	case WEXTRA_CUDA_DEVICES:		return NULL;
 	case WEXTRA_PREPARE_SPEC:		return sfmt("--prepare %s", wevent_str(hdr, e->stroff));
 	case WEXTRA_ACTIVATE_SPEC:		return sfmt("--activate %s", wevent_str(hdr, e->stroff));
 	case WEXTRA_STOP_SPEC:			return sfmt("--stop %s", wevent_str(hdr, e->stroff));
@@ -2456,7 +2458,8 @@ int main(int argc, char **argv)
 					struct wprof_extra_param *e = wevent_extra_param(dump_hdr, i);
 					if (e->kind == WEXTRA_METADATA) {
 						has_metadata = true;
-					} else if (e->kind == WEXTRA_STATS || e->kind == WEXTRA_STACK_CAPTURE) {
+					} else if (e->kind == WEXTRA_STATS || e->kind == WEXTRA_STACK_CAPTURE ||
+						   e->kind == WEXTRA_CUDA_DEVICES) {
 						/* excluded from extras printing */
 					} else {
 						has_extras = true;
@@ -2487,7 +2490,7 @@ int main(int argc, char **argv)
 					for (u64 i = 0; i < dump_hdr->extra_cnt; i++) {
 						struct wprof_extra_param *e = wevent_extra_param(dump_hdr, i);
 						if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS ||
-						    e->kind == WEXTRA_STACK_CAPTURE)
+						    e->kind == WEXTRA_STACK_CAPTURE || e->kind == WEXTRA_CUDA_DEVICES)
 							continue;
 						wprintf("    %s\n", extra_param_str(dump_hdr, e));
 					}
@@ -2717,6 +2720,9 @@ int main(int argc, char **argv)
 			case WEXTRA_FR_SPEC:
 			case WEXTRA_STACK_CAPTURE:
 				/* capture-time only; informational at replay (see cmdline reconstruction) */
+				break;
+			case WEXTRA_CUDA_DEVICES:
+				/* captured data, read directly by emit */
 				break;
 			default:
 				eprintf("Unrecognized extra param kind %d in data file, skipping\n", ep->kind);

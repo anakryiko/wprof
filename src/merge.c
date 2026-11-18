@@ -1421,9 +1421,27 @@ skip_pytorch:
 	free(wmerges);
 	free(fr_lists);
 
-	/* Cleanup CUDA dumps */
+	/* Cleanup CUDA dumps, keeping each process's device properties */
+	int *cuda_dev_blobs = calloc(wcuda_cnt, sizeof(*cuda_dev_blobs));
+	int cuda_dev_blob_cnt = 0;
 	for (int i = 0; i < wcuda_cnt; i++) {
 		struct wcuda_state *w = &wcudas[i];
+
+		if (w->respool_hdr && w->respool_hdr->dev_cnt > 0) {
+			const struct wcuda_data_hdr *h = w->respool_hdr;
+			size_t sz = sizeof(struct wprof_cuda_devices) + h->dev_cnt * sizeof(h->devs[0]);
+			struct wprof_cuda_devices *d = calloc(1, sz);
+
+			d->sz = sz;
+			d->pid = env.injectees[w->tracee_idx].pid;
+			d->cupti_version = h->cupti_version;
+			d->driver_version = h->driver_version;
+			d->dev_cnt = h->dev_cnt;
+			d->dev_sz = sizeof(h->devs[0]);
+			memcpy(d->devs, h->devs, h->dev_cnt * sizeof(h->devs[0]));
+			cuda_dev_blobs[cuda_dev_blob_cnt++] = persist_bloboff(&ps, d, sz, 8);
+			free(d);
+		}
 
 		if (w->respool_hdr)
 			munmap(w->respool_hdr, w->respool_sz);
@@ -1529,6 +1547,9 @@ skip_pytorch:
 	struct wprof_extra_param *extras = NULL;
 	u64 extra_cnt = 0;
 	collect_extras(&ps, &extras, &extra_cnt);
+	for (int i = 0; i < cuda_dev_blob_cnt; i++)
+		add_extra(&extras, &extra_cnt, WEXTRA_CUDA_DEVICES, cuda_dev_blobs[i]);
+	free(cuda_dev_blobs);
 
 	/* Prepare stats: allocate, collect everything except rusage, intern prog names */
 	struct wprof_stats *stats = prepare_stats(&ps, workers);

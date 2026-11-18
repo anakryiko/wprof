@@ -12,6 +12,8 @@
 #include <sched.h>
 #include <poll.h>
 #include <link.h>
+#include <dlfcn.h>
+#include <string.h>
 
 #include <usdt.h>
 
@@ -133,13 +135,156 @@ static u64 gpu_to_cpu_time_ns(u64 gpu_ts)
 	return gpu_ts + gpu_to_cpu_time_delta_ns;
 }
 
-static void print_cupti_version(void)
+static u32 cupti_version;
+
+/* ==================== CUDA device properties ==================== */
+
+typedef int CUdevice;
+typedef int CUresult;
+
+static CUresult (*cu_driver_get_version)(int *version);
+static CUresult (*cu_device_get_count)(int *count);
+static CUresult (*cu_device_get)(CUdevice *dev, int ordinal);
+static CUresult (*cu_device_get_name)(char *name, int len, CUdevice dev);
+static CUresult (*cu_device_get_uuid)(u8 uuid[16], CUdevice dev);
+static CUresult (*cu_device_total_mem)(size_t *bytes, CUdevice dev);
+static CUresult (*cu_device_get_attribute)(int *val, int attr, CUdevice dev);
+
+/* CUdevice_attribute values */
+enum {
+	CU_ATTR_MAX_THREADS_PER_BLOCK = 1,
+	CU_ATTR_MAX_SHARED_MEMORY_PER_BLOCK = 8,
+	CU_ATTR_WARP_SIZE = 10,
+	CU_ATTR_MAX_REGISTERS_PER_BLOCK = 12,
+	CU_ATTR_CLOCK_RATE = 13,
+	CU_ATTR_MULTIPROCESSOR_COUNT = 16,
+	CU_ATTR_PCI_BUS_ID = 33,
+	CU_ATTR_PCI_DEVICE_ID = 34,
+	CU_ATTR_MEMORY_CLOCK_RATE = 36,
+	CU_ATTR_GLOBAL_MEMORY_BUS_WIDTH = 37,
+	CU_ATTR_L2_CACHE_SIZE = 38,
+	CU_ATTR_MAX_THREADS_PER_MULTIPROCESSOR = 39,
+	CU_ATTR_PCI_DOMAIN_ID = 50,
+	CU_ATTR_COMPUTE_CAPABILITY_MAJOR = 75,
+	CU_ATTR_COMPUTE_CAPABILITY_MINOR = 76,
+	CU_ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 81,
+	CU_ATTR_MAX_REGISTERS_PER_MULTIPROCESSOR = 82,
+	CU_ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97,
+	CU_ATTR_MAX_BLOCKS_PER_MULTIPROCESSOR = 106,
+	CU_ATTR_RESERVED_SHARED_MEMORY_PER_BLOCK = 111,
+};
+
+static u32 cuda_driver_version;
+static int cuda_dev_cnt;
+static struct wcuda_device cuda_devs[WCUDA_MAX_DEVS];
+
+static void cuda_resolve_driver_syms(void)
 {
-	uint32_t version;
-	if (cupti_get_version(&version) != CUPTI_SUCCESS)
+	void *h = dlopen("libcuda.so.1", RTLD_NOLOAD | RTLD_LAZY);
+
+	if (!h) {
+		vlog("libcuda.so.1 isn't loaded (%s), no CUDA device properties\n", dlerror());
+		return;
+	}
+
+	cu_driver_get_version = dlsym(h, "cuDriverGetVersion");
+	cu_device_get_count = dlsym(h, "cuDeviceGetCount");
+	cu_device_get = dlsym(h, "cuDeviceGet");
+	cu_device_get_name = dlsym(h, "cuDeviceGetName");
+	cu_device_get_uuid = dlsym(h, "cuDeviceGetUuid_v2") ?: dlsym(h, "cuDeviceGetUuid");
+	cu_device_total_mem = dlsym(h, "cuDeviceTotalMem_v2");
+	cu_device_get_attribute = dlsym(h, "cuDeviceGetAttribute");
+
+	/* drop the extra reference; libcuda stays loaded for as long as CUPTI does */
+	dlclose(h);
+}
+
+static u32 cuda_dev_attr(CUdevice dev, int attr)
+{
+	int val = 0;
+
+	if (cu_device_get_attribute(&val, attr, dev) != 0)
+		return 0;
+	return val;
+}
+
+/*
+ * Needs CUDA to be initialized by the process, so this is tried at session
+ * start and, failing that, at session end.
+ */
+static void cuda_query_devices(void)
+{
+	int cnt = 0, ver = 0;
+
+	if (cuda_dev_cnt > 0)
+		return;
+	if (!cu_device_get_count || !cu_device_get || !cu_device_get_attribute)
+		return;
+	if (cu_device_get_count(&cnt) != 0 || cnt <= 0)
+		return;
+
+	if (cu_driver_get_version && cu_driver_get_version(&ver) == 0)
+		cuda_driver_version = ver;
+
+	for (int i = 0; i < cnt && i < WCUDA_MAX_DEVS; i++) {
+		struct wcuda_device *d = &cuda_devs[i];
+		size_t total_mem = 0;
+		CUdevice dev;
+
+		if (cu_device_get(&dev, i) != 0)
+			break;
+
+		memset(d, 0, sizeof(*d));
+		d->id = i;
+		d->compute_major = cuda_dev_attr(dev, CU_ATTR_COMPUTE_CAPABILITY_MAJOR);
+		d->compute_minor = cuda_dev_attr(dev, CU_ATTR_COMPUTE_CAPABILITY_MINOR);
+		d->num_sms = cuda_dev_attr(dev, CU_ATTR_MULTIPROCESSOR_COUNT);
+		d->warp_size = cuda_dev_attr(dev, CU_ATTR_WARP_SIZE);
+		d->max_threads_per_block = cuda_dev_attr(dev, CU_ATTR_MAX_THREADS_PER_BLOCK);
+		d->max_threads_per_sm = cuda_dev_attr(dev, CU_ATTR_MAX_THREADS_PER_MULTIPROCESSOR);
+		d->max_blocks_per_sm = cuda_dev_attr(dev, CU_ATTR_MAX_BLOCKS_PER_MULTIPROCESSOR);
+		d->regs_per_block = cuda_dev_attr(dev, CU_ATTR_MAX_REGISTERS_PER_BLOCK);
+		d->regs_per_sm = cuda_dev_attr(dev, CU_ATTR_MAX_REGISTERS_PER_MULTIPROCESSOR);
+		d->smem_per_block = cuda_dev_attr(dev, CU_ATTR_MAX_SHARED_MEMORY_PER_BLOCK);
+		d->smem_per_block_optin = cuda_dev_attr(dev, CU_ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN);
+		d->smem_per_sm = cuda_dev_attr(dev, CU_ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR);
+		d->reserved_smem_per_block = cuda_dev_attr(dev, CU_ATTR_RESERVED_SHARED_MEMORY_PER_BLOCK);
+		d->l2_cache_size = cuda_dev_attr(dev, CU_ATTR_L2_CACHE_SIZE);
+		d->clock_rate_khz = cuda_dev_attr(dev, CU_ATTR_CLOCK_RATE);
+		d->mem_clock_rate_khz = cuda_dev_attr(dev, CU_ATTR_MEMORY_CLOCK_RATE);
+		d->mem_bus_width = cuda_dev_attr(dev, CU_ATTR_GLOBAL_MEMORY_BUS_WIDTH);
+		d->pci_domain = cuda_dev_attr(dev, CU_ATTR_PCI_DOMAIN_ID);
+		d->pci_bus = cuda_dev_attr(dev, CU_ATTR_PCI_BUS_ID);
+		d->pci_device = cuda_dev_attr(dev, CU_ATTR_PCI_DEVICE_ID);
+		if (cu_device_total_mem && cu_device_total_mem(&total_mem, dev) == 0)
+			d->total_mem = total_mem;
+		if (cu_device_get_uuid)
+			cu_device_get_uuid(d->uuid, dev);
+		if (cu_device_get_name && cu_device_get_name(d->name, sizeof(d->name), dev) != 0)
+			d->name[0] = '\0';
+
+		cuda_dev_cnt = i + 1;
+	}
+
+	vlog("Queried %d CUDA device(s), driver version %u\n", cuda_dev_cnt, cuda_driver_version);
+}
+
+void cupti_fill_dev_info(struct wcuda_data_hdr *hdr)
+{
+	cuda_query_devices();
+
+	hdr->cupti_version = cupti_version;
+	hdr->driver_version = cuda_driver_version;
+	hdr->dev_cnt = cuda_dev_cnt;
+	memcpy(hdr->devs, cuda_devs, cuda_dev_cnt * sizeof(cuda_devs[0]));
+}
+
+static void detect_cupti_version(void)
+{
+	if (cupti_get_version(&cupti_version) != CUPTI_SUCCESS)
 		elog("FAILED to get CUPTI version!");
 	else
-		log("CUPTI version:%u\n", version);
+		log("CUPTI version:%u\n", cupti_version);
 }
 
 static void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_num_records)
@@ -563,7 +708,8 @@ int init_cupti_activities(void)
 		return -ESRCH;
 	}
 
-	print_cupti_version();
+	detect_cupti_version();
+	cuda_resolve_driver_syms();
 
 	vlog("CUPTI setup successfully initialized.\n");
 
@@ -669,7 +815,9 @@ int start_cupti_activities(void)
 		cupti_enable_subscription();
 
 	vlog("CUPTI activity subscription initialized successfully.\n");
-	
+
+	cuda_query_devices();
+
 	return 0;
 
 unsubscr:

@@ -138,6 +138,7 @@ int cuda_dump_finalize(void);
 int init_cupti_activities(void);
 int start_cupti_activities(void);
 void finalize_cupti_activities(void);
+void cupti_fill_dev_info(struct wcuda_data_hdr *hdr);
 
 int pytrace_session_setup(int events_fd, int respool_fd, int version_minor,
 			  unsigned long *sym_addrs, int sym_addr_cnt);

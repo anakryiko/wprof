@@ -7,6 +7,7 @@
 #include "wprof.h"
 #include "wevent.h"
 #include "pmu.h"
+#include "cuda_data.h"
 
 /* On-disk format version (hdr.version_major / hdr.version_minor). */
 enum wprof_data_version {
@@ -107,7 +108,24 @@ enum wprof_extra_param_kind {
 	WEXTRA_REQ_TASKS		= 33,
 	WEXTRA_REQ_RPC			= 34,
 	WEXTRA_STOP_SPEC		= 35,
+	WEXTRA_CUDA_DEVICES		= 36,	/* bloboff: struct wprof_cuda_devices; not a CLI option */
 };
+
+/* CUDA devices visible to one traced process, persisted via WEXTRA_CUDA_DEVICES */
+struct wprof_cuda_devices {
+	u32 sz;			/* total blob size */
+	u32 pid;		/* host PID */
+	u32 cupti_version;
+	u32 driver_version;
+	u32 dev_cnt;
+	u32 dev_sz;		/* sizeof(struct wcuda_device) at capture time */
+	struct wcuda_device devs[];
+} __attribute__((aligned(8)));
+
+static inline const struct wcuda_device *wprof_cuda_dev(const struct wprof_cuda_devices *d, u32 idx)
+{
+	return (const void *)d->devs + idx * d->dev_sz;
+}
 
 struct wprof_extra_param {
 	enum wprof_extra_param_kind kind;

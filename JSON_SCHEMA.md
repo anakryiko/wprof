@@ -83,6 +83,19 @@ The first line contains session metadata. Example:
 | `pmus`              | array of string | PMU counter names (e.g., `["instructions","cycles"]`, `[]` if none)    |
 | `metadata`          | object          | *(optional)* Capture environment: `uuid`, `hostname`, `kernel`, `arch` |
 | `extras`            | array of string | *(optional)* Non-default capture options, as command-line fragments    |
+| `cuda_devices`      | array of object | *(optional)* CUDA devices, per traced CUDA process (see below)         |
+
+Each `cuda_devices` entry describes the CUDA devices one traced process could
+see: `pid`, `driver_version` (as `cuDriverGetVersion()`, e.g. `13000`),
+`cupti_version` (as `cuptiGetVersion()`), and `devices`, an array of objects
+with `id` (the process's CUDA ordinal, as in `device_id` of CUDA events; subject
+to `CUDA_VISIBLE_DEVICES`), `name`, `uuid` (physical GPU, as in `nvidia-smi
+-L`), `pci_bus_id`, `compute_major`, `compute_minor`, `total_mem`, `num_sms`,
+`warp_size`, `max_threads_per_block`, `max_threads_per_sm`,
+`max_blocks_per_sm`, `regs_per_block`, `regs_per_sm`, `smem_per_block`,
+`smem_per_block_optin`, `smem_per_sm`, `reserved_smem_per_block`,
+`l2_cache_size`, `clock_rate_khz`, `mem_clock_rate_khz`, `mem_bus_width`
+(memory sizes in bytes, field meanings as in `cudaDeviceProp`).
 
 ## Callstacks (stack traces)
 
