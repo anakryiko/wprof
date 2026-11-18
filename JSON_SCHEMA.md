@@ -43,6 +43,7 @@ The first line contains session metadata. Example:
   "capture_pystacks": false,
   "capture_pytrace": false,
   "capture_pytorch": false,
+  "capture_torch_shapes": false,
   "capture_utrace": false,
   "capture_softirq": true,
   "capture_hardirq": true,
@@ -71,6 +72,7 @@ The first line contains session metadata. Example:
 | `capture_pystacks`  | bool            | Whether Python stack traces were captured                              |
 | `capture_pytrace`   | bool            | Whether Python function tracing was captured                           |
 | `capture_pytorch`   | bool            | Whether PyTorch RecordFunction tracing was captured                    |
+| `capture_torch_shapes` | bool         | Whether PyTorch op input shapes were captured (`-f torch-shapes`)      |
 | `capture_utrace`    | bool            | Whether user-defined tracing (utrace) was enabled                      |
 | `capture_softirq`   | bool            | Whether softirq events were captured                                   |
 | `capture_hardirq`   | bool            | Whether hardirq events were captured                                   |
@@ -1007,6 +1009,7 @@ covering autograd threads and other C++ threads.
 | `seq`      | int    | Optional. Non-zero autograd sequence number, if the op has one   |
 | `fwd_task` | task   | Optional, backward ops only. Thread that ran the forward op      |
 | `linked`   | bool   | Optional. `true` on both ends of a forward/backward op link      |
+| `args`     | object | Optional. Op arguments, with `-f torch-shapes`                   |
 
 A backward op (`fwd_task` set) corresponds to a forward op on `fwd_task`'s
 thread with the same `seq`. Several forward ops can share a `seq` (e.g.
@@ -1016,12 +1019,23 @@ pairs them up at capture time and sets `linked` on both: the forward op of a
 linked backward op is the linked op on `fwd_task`'s thread with the same `seq`.
 Either end may be filtered out of the output, e.g. by time range.
 
+`args` uses the same keys and value formats as Kineto's `cpu_op` args:
+
+| Key               | Type  | Description                                                              |
+|-------------------|-------|--------------------------------------------------------------------------|
+| `Input Dims`      | array | `-f torch-shapes`: per input, tensor sizes (`[]` for non-tensors); a list of size arrays for tensor lists |
+| `Input type`      | array | Per input, tensor dtype (e.g. `"float"`, `"c10::BFloat16"`), or `"Scalar"`, `"ScalarList"`, `"TensorList"`, `""` (other) |
+| `Input Strides`   | array | Per input, tensor strides, laid out like `Input Dims`                    |
+| `Concrete Inputs` | array | Per input, value of scalars and scalar lists as a string, `""` otherwise |
+
 ```json
 {
   "ts": 0.600100000,
   "t": "pytorch_entry",
   "task": {"tid": 1234, "pid": 1000, "comm": "pt_autograd_0"},
-  "name": "aten::mm"
+  "name": "aten::mm",
+  "args": {"Input Dims": [[256, 1024], [1024, 4096]], "Input type": ["c10::BFloat16", "c10::BFloat16"],
+           "Input Strides": [[1024, 1], [1, 1024]], "Concrete Inputs": ["", ""]}
 }
 ```
 

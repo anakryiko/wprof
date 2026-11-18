@@ -1322,7 +1322,8 @@ skip_pytorch:
 			}
 
 			wevent_sz = persist_pytorch_event(&ps, r, &wevent_buf, events_sz,
-							  inj->pid, inj->ns_pid, inj->proc_name, wtorch->strs);
+							  inj->pid, inj->ns_pid, inj->proc_name, wtorch->strs,
+							  wpytorch_args_str(wtorch->respool_hdr, 0));
 			if (wevent_sz < 0) {
 				eprintf("Failed to convert pytorch event for %s: %d\n", injectee_str(inj), wevent_sz);
 				return wevent_sz;

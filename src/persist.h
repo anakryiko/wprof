@@ -60,6 +60,7 @@ int persist_pytrace_event(struct persist_state *ps, const struct wpytrace_event 
 			 const struct wpytrace_code_entry *code_map, u64 code_map_cnt,
 			 const char *pytrace_strs);
 int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event *e, struct wevent *dst,
-			  u64 off, int host_pid, int ns_pid, const char *proc_name, const char *strs);
+			  u64 off, int host_pid, int ns_pid, const char *proc_name, const char *strs,
+			  const char *args_strs);
 
 #endif /* __PERSIST_H_ */

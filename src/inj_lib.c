@@ -854,7 +854,7 @@ static int handle_msg(struct inj_msg *msg, int *fds, int fd_cnt)
 		vlog("Setting up PyTorch feature...\n");
 
 		err = pytorch_session_setup(events_fd, respool_fd, msg->pytorch_setup.pytorch_sym_addrs,
-					    ARRAY_SIZE(msg->pytorch_setup.pytorch_sym_addrs));
+					    ARRAY_SIZE(msg->pytorch_setup.pytorch_sym_addrs), msg->pytorch_setup.flags);
 		if (err) {
 			elog("Failed to setup PyTorch feature: %d\n", err);
 			/* pytorch_session_setup() consumes both fds on failure */

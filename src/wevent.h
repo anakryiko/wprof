@@ -288,7 +288,14 @@ struct wevent {
 			 * fwd_task_id; both ends of a link have WEF_PYTORCH_LINKED set.
 			 */
 			u32 fwd_task_id;	/* backward op: task of its forward op; 0 for forward ops */
-			s64 seq_nr;
+			s64 seq_nr;		/* 0 if none */
+			/*
+			 * Optional tail after that, only on PYTORCH_ENTRY of ops with
+			 * captured op args (see wevent_pytorch_has_args()), with seq_nr
+			 * zeroed if the op has no sequence number. Op args are a string
+			 * of key/value pairs, see WPYTORCH_ARGS_SEP.
+			 */
+			u32 args_stroff;
 		} rf;
 
 		/* User-defined tracing (utrace) */
@@ -309,10 +316,16 @@ struct wevent {
 
 #define WEVENT_RF_SZ offsetofend(struct wevent, rf.name_stroff)
 #define WEVENT_RF_SEQ_SZ offsetofend(struct wevent, rf.seq_nr)
+#define WEVENT_RF_ARGS_SZ offsetofend(struct wevent, rf.args_stroff)
 
 static inline bool wevent_pytorch_has_seq(const struct wevent *e)
 {
-	return e->sz >= WEVENT_RF_SEQ_SZ;
+	return e->sz >= WEVENT_RF_SEQ_SZ && e->rf.seq_nr != 0;
+}
+
+static inline bool wevent_pytorch_has_args(const struct wevent *e)
+{
+	return e->sz >= WEVENT_RF_ARGS_SZ && e->rf.args_stroff != 0;
 }
 
 #define WEVENT_CUDA_KERNEL_BASE_SZ offsetofend(struct wevent, cuda_kernel.block_z)
@@ -364,7 +377,8 @@ static inline size_t wevent_fixed_sz(const struct wevent *e)
 	case EV_PYTRACE_ENTRY:	return WEVENT_SZ(pytrace);
 	case EV_PYTRACE_EXIT:	return WEVENT_SZ(pytrace);
 
-	case EV_PYTORCH_ENTRY:	return wevent_pytorch_has_seq(e) ? WEVENT_RF_SEQ_SZ : WEVENT_RF_SZ;
+	case EV_PYTORCH_ENTRY:	return e->sz >= WEVENT_RF_ARGS_SZ ? WEVENT_RF_ARGS_SZ :
+				       e->sz >= WEVENT_RF_SEQ_SZ ? WEVENT_RF_SEQ_SZ : WEVENT_RF_SZ;
 	case EV_PYTORCH_EXIT:	return WEVENT_RF_SZ;
 
 	case EV_UTRACE_INSTANT:

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
 /* Copyright (c) 2025 Meta Platforms, Inc. */
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include "stacktrace.h"
 #include "cuda_data.h"
 #include "cuda_occ.h"
+#include "pytorch_data.h"
 #include "demangle.h"
 #include "requests.h"
 #include "utrace_cfg.h"
@@ -4303,6 +4305,91 @@ static void emit_gpu_delay(u64 ts, int pid, u32 corr_id)
 	free(ci);
 }
 
+/*
+ * PyTorch op args (see WPYTORCH_ARGS_SEP) are split by NUL-terminating keys
+ * and values in place, in a copy that has to stay around until the event is
+ * written out (annotations point into it).
+ */
+static char *op_args_buf;
+static size_t op_args_cap;
+
+static char *op_args_copy(const char *args)
+{
+	size_t len = strlen(args) + 1;
+
+	if (len > op_args_cap) {
+		op_args_cap = len * 2;
+		op_args_buf = realloc(op_args_buf, op_args_cap);
+	}
+	memcpy(op_args_buf, args, len);
+	return op_args_buf;
+}
+
+static bool op_args_next(char **p, const char **key, char **val)
+{
+	char *s = *p, *sep, *kv;
+
+	if (!*s)
+		return false;
+
+	sep = strchr(s, WPYTORCH_ARGS_SEP);
+	if (sep) {
+		*sep = '\0';
+		*p = sep + 1;
+	} else {
+		*p = s + strlen(s);
+	}
+
+	kv = strchr(s, WPYTORCH_ARGS_KV_SEP);
+	*key = s;
+	if (kv) {
+		*kv = '\0';
+		*val = kv + 1;
+	} else {
+		*val = s + strlen(s);
+	}
+	return true;
+}
+
+/* values are JSON; show strings unquoted and integers as such */
+static void emit_op_args(struct worker_state *w, const char *args)
+{
+	char *p = op_args_copy(args), *val, *end;
+	const char *key;
+
+	while (op_args_next(&p, &key, &val)) {
+		struct pb_str name = iid_str(emit_intern_str(w, key), key);
+		size_t len = strlen(val);
+		long long v;
+
+		if (len >= 2 && val[0] == '"' && val[len - 1] == '"') {
+			val[len - 1] = '\0';
+			emit_kv_str(name, val + 1);
+			continue;
+		}
+
+		errno = 0;
+		v = strtoll(val, &end, 10);
+		if (len && *end == '\0' && errno == 0)
+			emit_kv_int(name, v);
+		else
+			emit_kv_str(name, val);
+	}
+}
+
+static void emit_op_args_json(struct json_state *j, const char *obj_key, const char *args)
+{
+	char *p = op_args_copy(args), *val;
+	const char *key;
+
+	json_subobj_start(j, obj_key);
+	while (op_args_next(&p, &key, &val)) {
+		json_key(j, key);
+		json_write(j, val, strlen(val));
+	}
+	json_obj_end(j);
+}
+
 static void emit_cuda_kernel_attrs(const struct wevent_cuda_kernel *cu)
 {
 	emit_kv_int(IID_ANNK_CUDA_REGS_PER_THREAD, cu->regs_per_thread);
@@ -5015,6 +5102,8 @@ static void uscope_emit_begin(struct worker_state *w, struct uscope_entry *u)
 
 	emit_slice_begin(track_uuid, u->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
 		emit_pytorch_link(e);
+		if (wevent_pytorch_has_args(e))
+			emit_op_args(w, wevent_str(hdr, e->rf.args_stroff));
 	}
 }
 
@@ -5220,6 +5309,8 @@ static void emit_pytorch_event_split(struct worker_state *w, const struct wevent
 	if (e->kind == EV_PYTORCH_ENTRY) {
 		emit_slice_begin(track_uuid, e->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
 			emit_pytorch_link(e);
+			if (wevent_pytorch_has_args(e))
+				emit_op_args(w, wevent_str(hdr, e->rf.args_stroff));
 		}
 		st->pytorch_depth++;
 	} else {
@@ -5254,6 +5345,8 @@ static void emit_pytorch_event_json(struct worker_state *w, const struct wevent 
 		if (e->flags & WEF_PYTORCH_LINKED)
 			json_kv_bool(j, "linked", true);
 	}
+	if (e->kind == EV_PYTORCH_ENTRY && wevent_pytorch_has_args(e))
+		emit_op_args_json(j, "args", wevent_str(hdr, e->rf.args_stroff));
 	json_obj_end(j);
 }
 

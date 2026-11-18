@@ -12,7 +12,22 @@ enum wpytorch_what {
 	WPYTORCH_ENTRY = 20,
 	WPYTORCH_EXIT  = 21,
 	WPYTORCH_ENTRY_SEQ = 22,	/* ENTRY carrying autograd sequence info (seq_nr, rf_tid) */
+	WPYTORCH_ENTRY_ARGS = 23,	/* ENTRY carrying op args (args_off) */
+	WPYTORCH_ENTRY_SEQ_ARGS = 24,	/* ENTRY carrying both */
 };
+
+/* injection setup flags (inj_msg_pytorch_setup.flags) */
+enum wpytorch_setup_flags {
+	WPYTORCH_CAPTURE_SHAPES = 0x1,	/* op input shapes/dtypes/strides/scalars */
+};
+
+/*
+ * Op args, interned as one string: "key<KV_SEP>value<SEP>key<KV_SEP>value...".
+ * Keys follow Kineto's ("Input Dims", ...); values are JSON
+ * (strings quoted, lists as arrays).
+ */
+#define WPYTORCH_ARGS_KV_SEP '\x1f'
+#define WPYTORCH_ARGS_SEP '\x1e'
 
 struct wpytorch_data_hdr {
 	char magic[6]; /* "WPYTO\0" */
@@ -21,16 +36,17 @@ struct wpytorch_data_hdr {
 	u64 sess_start_ns;
 	u64 sess_end_ns;
 	u64 strs_sz;		/* string pool immediately follows this header */
+	u64 args_strs_sz;	/* op args string pool follows the string pool */
 } __attribute__((aligned(8)));
 
 /*
  * RecordFunction (pytorch) event: an op entry/exit. Pytorch is the high-volume
  * stream, so the record is kept compact -- just a tid and the op name offset.
  *
- * Records are variable-sized (see wpytorch_event_sz()): only WPYTORCH_ENTRY_SEQ
- * records carry the autograd fields after name_off, all others end right after
- * name_off. seq_nr and rf_tid must only be accessed if what is
- * WPYTORCH_ENTRY_SEQ.
+ * Records are variable-sized (see wpytorch_event_sz()): only ENTRY_SEQ and
+ * ENTRY_SEQ_ARGS records carry the autograd fields after name_off, followed by
+ * a u64 holding args_off for ENTRY_ARGS/ENTRY_SEQ_ARGS (see wpytorch_args_off()).
+ * seq_nr and rf_tid must only be accessed if wpytorch_has_seq().
  *
  * WPYTORCH_ENTRY_SEQ is the ENTRY of an op that has an autograd sequence number.
  * A forward op gets the recording thread's current sequence number; the backward
@@ -61,15 +77,42 @@ _Static_assert(sizeof(struct wpytorch_event) == 24, "seq_nr and rf_tid must pack
 
 #define WPYTORCH_EVENT_SEQ_SZ	sizeof(struct wpytorch_event)
 #define WPYTORCH_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ - sizeof(u64))
+#define WPYTORCH_MAX_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ + sizeof(u64))
+
+static inline bool wpytorch_has_seq(const struct wpytorch_event *e)
+{
+	return e->what == WPYTORCH_ENTRY_SEQ || e->what == WPYTORCH_ENTRY_SEQ_ARGS;
+}
+
+static inline bool wpytorch_has_args(const struct wpytorch_event *e)
+{
+	return e->what == WPYTORCH_ENTRY_ARGS || e->what == WPYTORCH_ENTRY_SEQ_ARGS;
+}
+
+static inline u32 *wpytorch_args_off_ptr(struct wpytorch_event *e)
+{
+	return (void *)e + (wpytorch_has_seq(e) ? WPYTORCH_EVENT_SEQ_SZ : WPYTORCH_EVENT_SZ);
+}
+
+static inline u32 wpytorch_args_off(const struct wpytorch_event *e)
+{
+	return *wpytorch_args_off_ptr((struct wpytorch_event *)e);
+}
 
 static inline size_t wpytorch_event_sz(const struct wpytorch_event *e)
 {
-	return e->what == WPYTORCH_ENTRY_SEQ ? WPYTORCH_EVENT_SEQ_SZ : WPYTORCH_EVENT_SZ;
+	return (wpytorch_has_seq(e) ? WPYTORCH_EVENT_SEQ_SZ : WPYTORCH_EVENT_SZ) +
+	       (wpytorch_has_args(e) ? sizeof(u64) : 0);
 }
 
 static inline const char *wpytorch_str(struct wpytorch_data_hdr *hdr, u32 off)
 {
 	return (void *)hdr + hdr->hdr_sz + off;
+}
+
+static inline const char *wpytorch_args_str(struct wpytorch_data_hdr *hdr, u32 off)
+{
+	return (void *)hdr + hdr->hdr_sz + hdr->strs_sz + off;
 }
 
 /* WPYTORCH_EVENT ITERATOR */

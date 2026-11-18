@@ -92,6 +92,8 @@ const struct capture_feature capture_features[] = {
 	 offsetof(struct env, capture_pytrace), CFG_CAPTURE_PYTRACE},
 	{"PyTorch RecordFunction", "PyTorch:", "capture_pytorch", DEFAULT_CAPTURE_TORCH_PROFILER,
 	 offsetof(struct env, capture_pytorch), CFG_CAPTURE_PYTORCH},
+	{"PyTorch op input shapes", "PyTorch shapes:", "capture_torch_shapes", DEFAULT_CAPTURE_TORCH_SHAPES,
+	 offsetof(struct env, capture_torch_shapes), CFG_CAPTURE_TORCH_SHAPES},
 	{"user-defined tracing", "Utrace:", "capture_utrace", DEFAULT_CAPTURE_UTRACE,
 	 offsetof(struct env, capture_utrace), CFG_CAPTURE_UTRACE},
 	{"softirqs", "Softirqs:", "capture_softirq", DEFAULT_CAPTURE_SOFTIRQ,
@@ -2956,6 +2958,12 @@ int main(int argc, char **argv)
 	err = req_pmu_check_sched();
 	if (err)
 		goto cleanup;
+
+	if (env.capture_torch_shapes == TRUE && env.capture_pytorch != TRUE) {
+		eprintf("-f torch-shapes requires PyTorch tracing; add -f py-torch!\n");
+		err = -EINVAL;
+		goto cleanup;
+	}
 
 	/* resolve emit (-e) options not set on the CLI */
 	for (int i = 0; i < emit_feature_cnt; i++) {

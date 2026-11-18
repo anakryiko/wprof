@@ -71,6 +71,7 @@ struct env env = {
 	.capture_pystacks = UNSET,
 	.capture_pytrace = UNSET,
 	.capture_pytorch = UNSET,
+	.capture_torch_shapes = UNSET,
 	.capture_utrace = UNSET,
 	.capture_softirq = UNSET,
 	.capture_hardirq = UNSET,
@@ -206,6 +207,7 @@ static const struct argp_option opts[] = {
 	{ "feature", 'f', "FEAT", 0,
 	  "Data capture feature selector. Supported: ipi, req[=PATH|PID|comm:GLOB], scx, cuda[=nv-smi|all|PID], "
 	  "py-stacks[=nv-smi|PID], py-trace[=nv-smi|PID], py-torch[=nv-smi|PID], "
+	  "torch-shapes (PyTorch op input shapes, needs py-torch), "
 	  "softirq, hardirq, irq, wq, sched (on by default), wakeup (on by default), task-life (on by default). "
 	  "Request sub-features under -f req: req-ctxs, req-tasks, req-rpc (all on by default), "
 	  "req-pmu=ctxs|tasks|none (none by default). "
@@ -784,6 +786,8 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 				return -EINVAL;
 			}
 			env.capture_pytorch = val;
+		} else if (strcasecmp(arg, "torch-shapes") == 0) {
+			env.capture_torch_shapes = val;
 		} else if (strcasecmp(arg, "softirq") == 0) {
 			env.capture_softirq = val;
 		} else if (strcasecmp(arg, "hardirq") == 0) {

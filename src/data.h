@@ -51,6 +51,7 @@ enum cfg_feature_bit {
 	CFG_NO_WAKEUP		= 0x800, /* inverted (set = disabled) for backwards compat */
 	CFG_NO_TASK_LIFE	= 0x1000, /* inverted (set = disabled) for backwards compat */
 	CFG_NO_WQ		= 0x2000, /* inverted (set = disabled) for backwards compat */
+	CFG_CAPTURE_TORCH_SHAPES = 0x4000,
 };
 
 struct wprof_data_cfg {
