@@ -11,4 +11,7 @@ int init_emit(struct worker_state *w);
 int emit_trace(struct worker_state *w);
 u64 session_track_uuid(void);
 
+struct wcuda_device;
+const char *cuda_pci_bus_id_str(const struct wcuda_device *d);
+
 #endif /* __EMIT_H_ */

@@ -300,6 +300,7 @@ u64 resolve_timespec(const struct timespec_spec *spec, u64 start_ktime_ns);
 /* RFC 4122 UUID string: 36 chars (8-4-4-4-12 hex with dashes) + NUL. */
 #define UUID_STR_LEN 37
 void gen_uuid(char out[UUID_STR_LEN]);
+const char *uuid_str(const u8 uuid[16]);
 
 /* ARGS PARSING HELPERS */
 int append_str(char ***strs, int *cnt, const char *str);

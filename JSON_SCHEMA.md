@@ -83,6 +83,41 @@ The first line contains session metadata. Example:
 | `pmus`              | array of string | PMU counter names (e.g., `["instructions","cycles"]`, `[]` if none)    |
 | `metadata`          | object          | *(optional)* Capture environment: `uuid`, `hostname`, `kernel`, `arch` |
 | `extras`            | array of string | *(optional)* Non-default capture options, as command-line fragments    |
+| `cuda_devices`      | array of object | *(optional)* GPUs used by traced CUDA processes (see below)            |
+
+Each `cuda_devices` entry is one GPU used by one traced process, in PCI bus
+order. Processes excluded by replay filters are omitted. Fields from `name` on
+are absent if the process had no device info for that GPU. Field meanings
+follow `cudaDeviceProp`.
+
+| Field                     | Type   | Description                                                                               |
+|---------------------------|--------|-------------------------------------------------------------------------------------------|
+| `pid`                     | int    | Host PID of the traced process                                                            |
+| `pcomm`                   | string | Process name                                                                              |
+| `id`                      | int    | Process's CUDA ordinal, as `device_id` of CUDA events (subject to `CUDA_VISIBLE_DEVICES`) |
+| `name`                    | string | Device name (e.g., `"NVIDIA H100"`)                                                       |
+| `uuid`                    | string | Physical GPU UUID, as in `nvidia-smi -L` without the `GPU-` prefix                        |
+| `pci_bus_id`              | string | PCI address, `domain:bus:device.0`                                                        |
+| `driver_version`          | int    | CUDA driver version, as `cuDriverGetVersion()` (e.g., `13000`)                            |
+| `cupti_version`           | int    | CUPTI version, as `cuptiGetVersion()`                                                     |
+| `compute_major`           | int    | Compute capability, major                                                                 |
+| `compute_minor`           | int    | Compute capability, minor                                                                 |
+| `total_mem`               | int    | Global memory, bytes                                                                      |
+| `num_sms`                 | int    | Number of SMs                                                                             |
+| `warp_size`               | int    | Threads per warp                                                                          |
+| `max_threads_per_block`   | int    | Max threads per block                                                                     |
+| `max_threads_per_sm`      | int    | Max resident threads per SM                                                               |
+| `max_blocks_per_sm`       | int    | Max resident blocks per SM                                                                |
+| `regs_per_block`          | int    | 32-bit registers available per block                                                      |
+| `regs_per_sm`             | int    | 32-bit registers per SM                                                                   |
+| `smem_per_block`          | int    | Shared memory per block (default limit), bytes                                            |
+| `smem_per_block_optin`    | int    | Shared memory per block with opt-in, bytes                                                |
+| `smem_per_sm`             | int    | Shared memory per SM, bytes                                                               |
+| `reserved_smem_per_block` | int    | Shared memory reserved by CUDA per block, bytes                                           |
+| `l2_cache_size`           | int    | L2 cache size, bytes                                                                      |
+| `clock_rate_khz`          | int    | Peak SM clock, kHz                                                                        |
+| `mem_clock_rate_khz`      | int    | Peak memory clock, kHz                                                                    |
+| `mem_bus_width`           | int    | Global memory bus width, bits                                                             |
 
 ## Callstacks (stack traces)
 

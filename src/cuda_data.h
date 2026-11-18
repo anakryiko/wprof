@@ -13,6 +13,47 @@ struct wcuda_data_cfg {
 	int dummy;
 };
 
+/*
+ * CUDA device properties, as seen by one process: id is that process's CUDA
+ * ordinal (subject to CUDA_VISIBLE_DEVICES), the same one CUPTI reports as
+ * deviceId; uuid identifies the physical GPU.
+ *
+ * Also persisted as is, as one WEXTRA_CUDA_DEVICE blob per GPU used by a
+ * traced process. Append-only: readers zero-fill fields past sz.
+ */
+struct wcuda_device {
+	u32 sz;			/* sizeof(struct wcuda_device), set when persisted */
+	u32 pid;		/* host PID, set when persisted */
+	u32 id;
+	u32 pcomm_stroff;	/* set when persisted */
+	u32 name_stroff;	/* into the CUDA dump's string pool until persisted; 0 if no device info */
+	u32 driver_version;	/* cuDriverGetVersion() */
+	u32 cupti_version;	/* cuptiGetVersion() */
+	u32 compute_major;
+	u32 compute_minor;
+	u32 num_sms;
+	u32 warp_size;
+	u32 max_threads_per_block;
+	u32 max_threads_per_sm;
+	u32 max_blocks_per_sm;
+	u32 regs_per_block;
+	u32 regs_per_sm;
+	u32 smem_per_block;
+	u32 smem_per_block_optin;
+	u32 smem_per_sm;
+	u32 reserved_smem_per_block;
+	u32 l2_cache_size;
+	u32 clock_rate_khz;
+	u32 mem_clock_rate_khz;
+	u32 mem_bus_width;
+	u32 pci_domain;
+	u32 pci_bus;
+	u32 pci_device;
+	u32 reserved;
+	u64 total_mem;
+	u8 uuid[16];
+} __attribute__((aligned(8)));
+
 struct wcuda_data_hdr {
 	char magic[6]; /* "WCUDA\0" */
 	u16 hdr_sz;
@@ -21,8 +62,10 @@ struct wcuda_data_hdr {
 	int version_minor;
 	u64 sess_start_ns;
 	u64 sess_end_ns;
-	u64 strs_sz;		/* string pool immediately follows this header */
+	u64 strs_sz;		/* string pool follows the device records */
 	struct wcuda_data_cfg cfg;
+
+	u32 dev_cnt;		/* struct wcuda_device records right after this header, index == id */
 } __attribute__((aligned(8)));
 
 enum wcuda_event_kind {
@@ -141,7 +184,7 @@ struct wcuda_event {
 
 static inline const char *wcuda_str(struct wcuda_data_hdr *hdr, u32 off)
 {
-	return (void *)hdr + hdr->hdr_sz + off;
+	return (void *)hdr + hdr->hdr_sz + hdr->dev_cnt * sizeof(struct wcuda_device) + off;
 }
 
 /* WCUDA_EVENT ITERATOR */

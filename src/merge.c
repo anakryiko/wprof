@@ -125,6 +125,38 @@ static void add_extra(struct wprof_extra_param **extras, u64 *cnt,
 	*cnt += 1;
 }
 
+static int cuda_gpu_cmp(const void *a, const void *b)
+{
+	const struct wcuda_device *x = *(const struct wcuda_device **)a;
+	const struct wcuda_device *y = *(const struct wcuda_device **)b;
+
+	if (x->pci_domain != y->pci_domain)
+		return x->pci_domain < y->pci_domain ? -1 : 1;
+	if (x->pci_bus != y->pci_bus)
+		return x->pci_bus < y->pci_bus ? -1 : 1;
+	if (x->pci_device != y->pci_device)
+		return x->pci_device < y->pci_device ? -1 : 1;
+	if (x->pid != y->pid)
+		return x->pid < y->pid ? -1 : 1;
+	return x->id - y->id;
+}
+
+/* one WEXTRA_CUDA_DEVICE per GPU used by a traced process, in PCI bus order (as nvidia-smi lists them) */
+static void add_cuda_gpu_extras(struct persist_state *ps, struct wprof_extra_param **extras, u64 *cnt)
+{
+	struct wcuda_device **gpus = calloc(hashmap__size(ps->cuda_gpus), sizeof(*gpus));
+	struct hashmap_entry *entry;
+	size_t gpu_cnt = 0, bkt;
+
+	hashmap__for_each_entry(ps->cuda_gpus, entry, bkt)
+		gpus[gpu_cnt++] = entry->pvalue;
+	qsort(gpus, gpu_cnt, sizeof(*gpus), cuda_gpu_cmp);
+
+	for (size_t i = 0; i < gpu_cnt; i++)
+		add_extra(extras, cnt, WEXTRA_CUDA_DEVICE, persist_bloboff(ps, gpus[i], sizeof(*gpus[i]), 8));
+	free(gpus);
+}
+
 /* arg holds the ST_XXX kind; the union holds its parameter (pmu spec stroff, or timer rate as value). */
 static void add_stack_capture(struct wprof_extra_param **extras, u64 *cnt,
 			      enum stack_trace_kind st_kind, u32 param)
@@ -979,7 +1011,7 @@ int wprof_persist_data(const char *workdir_name, struct worker_state *workers,
 				wcuda->respool_hdr = NULL;
 				goto skip_cuda;
 			}
-			wcuda->strs = (void *)wcuda->respool_hdr + wcuda->respool_hdr->hdr_sz;
+			wcuda->strs = wcuda_str(wcuda->respool_hdr, 0);
 
 			wcuda->tracee_idx = i;
 			wcuda->rec_idx = 0;
@@ -1259,8 +1291,8 @@ skip_pytorch:
 				continue;
 			}
 
-			wevent_sz = persist_cuda_event(&ps, r, &wevent_buf,
-						       inj->pid, inj->proc_name, wcuda->strs);
+			wevent_sz = persist_cuda_event(&ps, r, &wevent_buf, inj->pid, inj->proc_name,
+						       wcuda->respool_hdr, wcuda->strs);
 			if (wevent_sz < 0) {
 				eprintf("Failed to convert CUDA event for %s: %d\n", injectee_str(inj), wevent_sz);
 				return wevent_sz;
@@ -1537,6 +1569,7 @@ skip_pytorch:
 	struct wprof_extra_param *extras = NULL;
 	u64 extra_cnt = 0;
 	collect_extras(&ps, &extras, &extra_cnt);
+	add_cuda_gpu_extras(&ps, &extras, &extra_cnt);
 
 	/* Prepare stats: allocate, collect everything except rusage, intern prog names */
 	struct wprof_stats *stats = prepare_stats(&ps, workers);

@@ -7,6 +7,7 @@
 #include "wprof.h"
 #include "wevent.h"
 #include "pmu.h"
+#include "cuda_data.h"
 
 /* On-disk format version (hdr.version_major / hdr.version_minor). */
 enum wprof_data_version {
@@ -107,6 +108,7 @@ enum wprof_extra_param_kind {
 	WEXTRA_REQ_TASKS		= 33,
 	WEXTRA_REQ_RPC			= 34,
 	WEXTRA_STOP_SPEC		= 35,
+	WEXTRA_CUDA_DEVICE		= 36,	/* bloboff: struct wcuda_device; not a CLI option */
 };
 
 struct wprof_extra_param {
@@ -400,6 +402,17 @@ static inline const char *wevent_str(struct wprof_data_hdr *hdr, u32 off)
 static inline const void *wevent_blob(struct wprof_data_hdr *hdr, u32 off)
 {
 	return (void *)hdr + hdr->hdr_sz + hdr->blobs_off + off;
+}
+
+/* WEXTRA_CUDA_DEVICE blob, with fields its writer didn't know about zeroed */
+static inline struct wcuda_device wevent_cuda_device(struct wprof_data_hdr *hdr, u32 bloboff)
+{
+	const struct wcuda_device *src = wevent_blob(hdr, bloboff);
+	struct wcuda_device d;
+
+	memset(&d, 0, sizeof(d));
+	memcpy(&d, src, src->sz < sizeof(d) ? src->sz : sizeof(d));
+	return d;
 }
 
 static inline struct wevent_task *wevent_task(struct wprof_data_hdr *hdr, u32 id)

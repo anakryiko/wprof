@@ -612,7 +612,7 @@ int cuda_dump_finalize(void)
 	/* finalize the headerless data stream: just flush and close */
 	chunker_finalize(&cuda_chunker);
 
-	/* write the resource pool: header followed by the string pool */
+	/* write the resource pool: header, device records, then the string pool */
 	const char *strs = strset__data(cuda_respool_strs);
 	size_t strs_sz = strset__data_size(cuda_respool_strs);
 
@@ -622,12 +622,19 @@ int cuda_dump_finalize(void)
 	hdr.sess_end_ns = run_ctx->sess_end_ts;
 	hdr.strs_sz = strs_sz;
 	hdr.cfg.dummy = 0;
+	const struct wcuda_device *devs = cuda_devices(&hdr.dev_cnt);
 
 	inj_untrack_dump_fd(fileno(cuda_respool_dump));
 
 	if (fwrite(&hdr, sizeof(hdr), 1, cuda_respool_dump) != 1) {
 		err = -errno;
 		elog("Failed to fwrite() CUDA resource pool header: %d\n", err);
+		return err;
+	}
+
+	if (fwrite(devs, sizeof(*devs), hdr.dev_cnt, cuda_respool_dump) != hdr.dev_cnt) {
+		err = -errno;
+		elog("Failed to write CUDA devices to CUDA resource pool: %d\n", err);
 		return err;
 	}
 
