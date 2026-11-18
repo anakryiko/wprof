@@ -270,6 +270,8 @@ static void collect_extras(struct persist_state *ps, struct wprof_extra_param **
 		add_extra(extras, cnt, WEXTRA_REQ_PMU, env.req_pmu_layer);
 	if (env.capture_cuda_bpf != DEFAULT_CAPTURE_CUDA_BPF)
 		add_extra(extras, cnt, WEXTRA_CUDA_BPF, env.capture_cuda_bpf == TRUE);
+	if (env.capture_pytorch_inputs)
+		add_extra(extras, cnt, WEXTRA_PYTORCH_PARTS, env.capture_pytorch_inputs);
 
 	/* Persist built-in and user-provided metadata */
 	char hostname[256], uuid[UUID_STR_LEN];
@@ -354,6 +356,8 @@ static int stat_elem_cnt(enum wprof_stat_id id, int rb_cnt, int cpu_cnt,
 	case WSTAT_PYTORCH_DATA_SZ:
 	case WSTAT_PYTRACE_STR_DROP_CNT:
 	case WSTAT_PYTORCH_STR_DROP_CNT:
+	case WSTAT_PYTORCH_INPUTS_DROP_CNT:
+	case WSTAT_PYTORCH_INPUTS_DISABLED:
 		return 1 + py_cnt;
 	/* per-PMU (real counters only); index 0 is global/unused */
 	case WSTAT_PMU_ACTIVE_FRAC:
@@ -586,6 +590,8 @@ skip_bpf_stats:
 	u64 *pytorch_data_sz = wstats(s, WSTAT_PYTORCH_DATA_SZ, NULL);
 	u64 *pytrace_str_drop_cnt = wstats(s, WSTAT_PYTRACE_STR_DROP_CNT, NULL);
 	u64 *pytorch_str_drop_cnt = wstats(s, WSTAT_PYTORCH_STR_DROP_CNT, NULL);
+	u64 *pytorch_inputs_drop_cnt = wstats(s, WSTAT_PYTORCH_INPUTS_DROP_CNT, NULL);
+	u64 *pytorch_inputs_disabled = wstats(s, WSTAT_PYTORCH_INPUTS_DISABLED, NULL);
 
 	int pi = 0;
 	for (int i = 0; i < env.injectee_cnt; i++) {
@@ -610,6 +616,8 @@ skip_bpf_stats:
 		pytorch_data_sz[1 + pi] = inj->ctx->pytorch_byte_sz;
 		pytrace_str_drop_cnt[1 + pi] = inj->ctx->pytrace_str_drop_cnt;
 		pytorch_str_drop_cnt[1 + pi] = inj->ctx->pytorch_str_drop_cnt;
+		pytorch_inputs_drop_cnt[1 + pi] = inj->ctx->pytorch_inputs_drop_cnt;
+		pytorch_inputs_disabled[1 + pi] = inj->ctx->pytorch_inputs_disabled;
 
 		/* global */
 		pytrace_event_cnt[0] += inj->ctx->pytrace_event_cnt;
@@ -619,6 +627,8 @@ skip_bpf_stats:
 		pytorch_data_sz[0] += inj->ctx->pytorch_byte_sz;
 		pytrace_str_drop_cnt[0] += inj->ctx->pytrace_str_drop_cnt;
 		pytorch_str_drop_cnt[0] += inj->ctx->pytorch_str_drop_cnt;
+		pytorch_inputs_drop_cnt[0] += inj->ctx->pytorch_inputs_drop_cnt;
+		pytorch_inputs_disabled[0] += inj->ctx->pytorch_inputs_disabled;
 
 		pi++;
 	}
@@ -1197,14 +1207,19 @@ skip_pytorch:
 		continue;
 	}
 
+	/* big enough for any variable-sized wevent, e.g. a pytorch op with its inputs */
+	union {
+		struct wevent e;
+		u8 raw[WEVENT_RF_MAX_SZ];
+	} rec;
+	struct wevent *e = &rec.e;
+
 	/*
 	 * Merge and convert events in timestamp order. Pick the next event with
 	 * a min priority queue over each stream's head, keyed by (timestamp,
 	 * stream index); the stream-index tie-break keeps the lowest-index
 	 * stream on equal timestamps, matching the original linear scan.
 	 */
-	struct wevent wevent_buf;
-
 	int stream_cnt = env.ringbuf_cnt + wcuda_cnt + wpytrace_cnt + wpytorch_cnt;
 	struct wpq *pq = wpq_new(stream_cnt);
 
@@ -1262,7 +1277,7 @@ skip_pytorch:
 				continue;
 			}
 
-			wevent_sz = persist_bpf_event(&ps, r, &wevent_buf);
+			wevent_sz = persist_bpf_event(&ps, r, e);
 			if (wevent_sz < 0) {
 				eprintf("Failed to convert BPF event for RB #%d: %d\n", widx, wevent_sz);
 				return wevent_sz;
@@ -1305,7 +1320,7 @@ skip_pytorch:
 				continue;
 			}
 
-			wevent_sz = persist_cuda_event(&ps, r, &wevent_buf, inj->pid, inj->proc_name,
+			wevent_sz = persist_cuda_event(&ps, r, e, inj->pid, inj->proc_name,
 						       wcuda->respool_hdr, wcuda->strs);
 			if (wevent_sz < 0) {
 				eprintf("Failed to convert CUDA event for %s: %d\n", injectee_str(inj), wevent_sz);
@@ -1338,7 +1353,7 @@ skip_pytorch:
 				continue;
 			}
 
-			wevent_sz = persist_pytrace_event(&ps, r, &wevent_buf,
+			wevent_sz = persist_pytrace_event(&ps, r, e,
 							 inj->pid, inj->ns_pid, inj->proc_name,
 							 wpy->code_map, wpy->code_map_cnt, wpy->strs);
 			if (wevent_sz < 0) {
@@ -1375,7 +1390,7 @@ skip_pytorch:
 				continue;
 			}
 
-			wevent_sz = persist_pytorch_event(&ps, r, &wevent_buf, events_sz,
+			wevent_sz = persist_pytorch_event(&ps, r, e, events_sz,
 							  inj->pid, inj->ns_pid, inj->proc_name, wtorch->strs);
 			if (wevent_sz < 0) {
 				eprintf("Failed to convert pytorch event for %s: %d\n", injectee_str(inj), wevent_sz);
@@ -1401,22 +1416,22 @@ skip_pytorch:
 		 * checkpoints across idle gaps; seeding tsidx_next_ts to the session
 		 * start makes the first event checkpoint 0 (offset 0, index 0).
 		 */
-		if (ts_after_or_at(wevent_buf.ts, tsidx_next_ts)) {
+		if (ts_after_or_at(e->ts, tsidx_next_ts)) {
 			if (tsidx_cnt == tsidx_cap) {
 				tsidx_cap = tsidx_cap ? tsidx_cap * 4 / 3 : 64;
 				tsidx = realloc(tsidx, tsidx_cap * sizeof(*tsidx));
 			}
 			tsidx[tsidx_cnt++] = (struct wprof_tsidx_ent){
-				.ts = wevent_buf.ts,
+				.ts = e->ts,
 				.off = events_sz,
 			};
-			tsidx_next_ts = wevent_buf.ts + WPROF_TSIDX_PERIOD_NS;
+			tsidx_next_ts = e->ts + WPROF_TSIDX_PERIOD_NS;
 		}
 
 		event_cnt += 1;
 		events_sz += wevent_sz;
 
-		if (fwrite(&wevent_buf, wevent_sz, 1, data_dump) != 1) {
+		if (fwrite(e, wevent_sz, 1, data_dump) != 1) {
 			err = -errno;
 			if (widx < env.ringbuf_cnt) {
 				eprintf("Failed to fwrite() event from ringbuf #%d ('%s'): %d\n",

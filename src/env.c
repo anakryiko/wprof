@@ -79,6 +79,7 @@ struct env env = {
 	.capture_wakeup = UNSET,
 	.capture_task_life = UNSET,
 	.capture_wq = UNSET,
+	.capture_pytorch_inputs = WPYTORCH_PART_UNSET,
 	.emit_sched_view = UNSET,
 	.emit_numa = UNSET,
 	.emit_tidpid = UNSET,
@@ -206,6 +207,7 @@ static const struct argp_option opts[] = {
 	  "Data capture feature selector. Supported: ipi, req[=PATH|PID|comm:GLOB], scx, cuda[=nv-smi|all|PID], "
 	  "cuda-bpf[=nv-smi|all|PID], "
 	  "py-stacks[=nv-smi|PID], py-trace[=nv-smi|PID], py-torch[=nv-smi|PID], "
+	  "py-torch-inputs[=shapes|types|vals|all], "
 	  "softirq, hardirq, irq, wq, sched (on by default), wakeup (on by default), task-life (on by default). "
 	  "Request sub-features under -f req: req-ctxs, req-tasks, req-rpc (all on by default), "
 	  "req-pmu=ctxs|tasks|none (none by default). "
@@ -273,6 +275,18 @@ static enum stack_trace_kind parse_stack_kinds(const char *arg)
 
 	eprintf("Unrecognized stack trace kind: '%s'\n", arg);
 	return ST_ERR;
+}
+
+/* PART of -f py-torch-inputs=PART: a part name or all; 0 if unrecognized */
+static enum wpytorch_part parse_pytorch_inputs(const char *arg)
+{
+	if (strcasecmp(arg, "all") == 0)
+		return WPYTORCH_PART_INPUTS;
+	for (int i = 0; i < ARRAY_SIZE(wpytorch_input_part_names); i++) {
+		if (strcasecmp(arg, wpytorch_input_part_names[i]) == 0)
+			return 1 << i;
+	}
+	return 0;
 }
 
 static int parse_trigger(const char *arg, struct trigger_spec *spec)
@@ -817,6 +831,25 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 				return -EINVAL;
 			}
 			env.capture_pytorch = val;
+		} else if (strcasecmp(arg, "py-torch-inputs") == 0) {
+			if (env.capture_pytorch_inputs == WPYTORCH_PART_UNSET || val == FALSE)
+				env.capture_pytorch_inputs = 0;
+			if (val == TRUE)
+				env.capture_pytorch_inputs |= WPYTORCH_PART_SHAPES | WPYTORCH_PART_TYPES;
+		} else if (strncasecmp(arg, "py-torch-inputs=", 16) == 0) {
+			enum wpytorch_part parts = parse_pytorch_inputs(arg + 16);
+
+			if (val == FALSE) {
+				eprintf("-f no-py-torch-inputs=... feature form doesn't make much sense!\n");
+				return -EINVAL;
+			}
+			if (parts == 0) {
+				eprintf("Unrecognized PyTorch op inputs '%s', use shapes, types, vals, or all!\n", arg + 16);
+				return -EINVAL;
+			}
+			if (env.capture_pytorch_inputs == WPYTORCH_PART_UNSET)
+				env.capture_pytorch_inputs = 0;
+			env.capture_pytorch_inputs |= parts;
 		} else if (strcasecmp(arg, "softirq") == 0) {
 			env.capture_softirq = val;
 		} else if (strcasecmp(arg, "hardirq") == 0) {

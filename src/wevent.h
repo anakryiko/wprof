@@ -5,6 +5,7 @@
 
 #include "wprof_types.h"
 #include "wprof.h"
+#include "pytorch_data.h"
 
 /*
  * Persisted event structures (wevent_*).
@@ -45,6 +46,7 @@ struct wevent_pmu_def {
 /* Flags stored in wevent.flags */
 enum wevent_flag {
 	WEF_PYTORCH_LINKED = 0x1,	/* PYTORCH_ENTRY: one end of a forward/backward op link */
+	WEF_PYTORCH_EXT = 0x2,		/* PYTORCH_ENTRY: carries extension parts (op inputs), see wevent_pytorch_ext() */
 };
 
 /* Full persisted event - header followed by type-specific data */
@@ -284,7 +286,14 @@ struct wevent {
 			 * fwd_task_id; both ends of a link have WEF_PYTORCH_LINKED set.
 			 */
 			u32 fwd_task_id;	/* backward op: task of its forward op; 0 for forward ops */
-			s64 seq_nr;
+			s64 seq_nr;		/* 0 if none */
+			/*
+			 * Optional tail after that, only on PYTORCH_ENTRY with
+			 * WEF_PYTORCH_EXT set (with zeroed sequence fields if the op
+			 * has no sequence number): the extension as recorded in the
+			 * tracee, see struct wpytorch_entry_ext.
+			 */
+			struct wpytorch_entry_ext ext;
 		} rf;
 
 		/* User-defined tracing (utrace) */
@@ -305,10 +314,17 @@ struct wevent {
 
 #define WEVENT_RF_SZ offsetofend(struct wevent, rf.name_stroff)
 #define WEVENT_RF_SEQ_SZ offsetofend(struct wevent, rf.seq_nr)
+#define WEVENT_RF_MAX_SZ (WEVENT_RF_SEQ_SZ + sizeof(struct wpytorch_entry_ext) + WPYTORCH_INPUTS_MAX_SZ)
 
 static inline bool wevent_pytorch_has_seq(const struct wevent *e)
 {
-	return e->sz >= WEVENT_RF_SEQ_SZ;
+	return e->sz >= WEVENT_RF_SEQ_SZ && e->rf.seq_nr != 0;
+}
+
+/* op inputs header (payloads follow it), NULL if the event isn't an op with inputs */
+static inline const struct wpytorch_entry_ext *wevent_pytorch_ext(const struct wevent *e)
+{
+	return e->kind == EV_PYTORCH_ENTRY && (e->flags & WEF_PYTORCH_EXT) ? &e->rf.ext : NULL;
 }
 
 /* task->prio narrowed to u8 on the wire, where 0xff stands in for SCHED_DEADLINE's -1 */

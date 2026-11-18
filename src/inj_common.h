@@ -8,6 +8,7 @@
 #include "wprof_types.h"
 #include "cuda_data.h"
 #include "pytrace_data.h"
+#include "pytorch_data.h"
 
 #ifndef MAX_UDS_FD_CNT
 #define MAX_UDS_FD_CNT 16
@@ -122,6 +123,8 @@ struct inj_run_ctx {
 	long pytorch_event_cnt;		/* captured events */
 	long pytorch_byte_sz;		/* captured event bytes */
 	long pytorch_str_drop_cnt;	/* strings not fitting into the string pool */
+	long pytorch_inputs_drop_cnt;	/* ops with inputs dropped: too big, layout mismatch */
+	bool pytorch_inputs_disabled;	/* op inputs capture turned off on a layout mismatch */
 
 	/* libwprofinj.so and RecordFunction trampoline copy addresses, for stack symbolization */
 	u64 lib_start;			/* ELF virtual address 0 */
@@ -201,6 +204,7 @@ struct inj_msg {
 		} pytrace_setup;
 		struct inj_msg_pytorch_setup {
 			unsigned long pytorch_sym_addrs[PYTORCH_SYM_CNT];
+			enum wpytorch_part parts;
 			/* pytorch dump fd passed as ancillary data */
 		} pytorch_setup;
 		struct inj_msg_start_session {
