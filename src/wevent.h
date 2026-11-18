@@ -210,6 +210,18 @@ struct wevent {
 			u32 stream_id;
 			u32 grid_x, grid_y, grid_z;
 			u32 block_x, block_y, block_z;
+			/* optional tail, absent in older data dumps (check e->sz) */
+			u32 static_smem;
+			u32 dynamic_smem;
+			u32 local_mem_per_thread;
+			u32 smem_carveout;	/* per-SM shared memory carveout (CUPTI's sharedMemoryExecuted) */
+			u16 regs_per_thread;
+			/* zeroed if CUPTI predates CUpti_ActivityKernel9 */
+			u8 channel_type;	/* enum wcuda_channel_type */
+			u32 channel_id;
+			u32 graph_id;
+			u64 graph_node_id;
+			u32 cluster_x, cluster_y, cluster_z;
 		} cuda_kernel;
 
 		struct wevent_cuda_memcpy {

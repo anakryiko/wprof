@@ -565,6 +565,16 @@ const char *cuda_pci_bus_id_str(const struct wcuda_device *d)
 	return sfmt("%08X:%02X:%02X.0", d->pci_domain, d->pci_bus, d->pci_device);
 }
 
+static const char *cuda_channel_type_str(u8 channel_type)
+{
+	switch (channel_type) {
+	case WCUDA_CHANNEL_COMPUTE: return "compute";
+	case WCUDA_CHANNEL_ASYNC_MEMCPY: return "async_memcpy";
+	case WCUDA_CHANNEL_DECOMP: return "decomp";
+	default: return "unknown";
+	}
+}
+
 int init_emit(struct worker_state *w)
 {
 	tasks = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
@@ -4307,6 +4317,26 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 		emit_kv_int(IID_ANNK_CUDA_GRID_Y, cu->grid_y);
 		emit_kv_int(IID_ANNK_CUDA_GRID_Z, cu->grid_z);
 
+		if (e->sz >= offsetofend(struct wevent, cuda_kernel.cluster_z)) {
+			emit_kv_int(IID_ANNK_CUDA_REGS_PER_THREAD, cu->regs_per_thread);
+			emit_kv_int(IID_ANNK_CUDA_STATIC_SMEM, cu->static_smem);
+			emit_kv_int(IID_ANNK_CUDA_DYNAMIC_SMEM, cu->dynamic_smem);
+			if (cu->local_mem_per_thread)
+				emit_kv_int(IID_ANNK_CUDA_LOCAL_MEM, cu->local_mem_per_thread);
+			emit_kv_int(IID_ANNK_CUDA_SMEM_CARVEOUT, cu->smem_carveout);
+			if (cu->graph_id) {
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_ID, cu->graph_id);
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_NODE_ID, cu->graph_node_id);
+			}
+			emit_kv_int(IID_ANNK_CUDA_CHANNEL_ID, cu->channel_id);
+			emit_kv_str(IID_ANNK_CUDA_CHANNEL_TYPE, cuda_channel_type_str(cu->channel_type));
+			if (cu->cluster_x) {
+				emit_kv_int(IID_ANNK_CUDA_CLUSTER_X, cu->cluster_x);
+				emit_kv_int(IID_ANNK_CUDA_CLUSTER_Y, cu->cluster_y);
+				emit_kv_int(IID_ANNK_CUDA_CLUSTER_Z, cu->cluster_z);
+			}
+		}
+
 		emit_flow_id2(FLOW_CUDA, task.pid, cu->corr_id);
 	}
 
@@ -4341,6 +4371,28 @@ static void emit_cuda_kernel_json(struct worker_state *w, const struct wevent *e
 	json_arr_int(j, cu->block_z);
 	json_arr_end(j);
 	json_kv_int(j, "corr_id", cu->corr_id);
+
+	if (e->sz >= offsetofend(struct wevent, cuda_kernel.cluster_z)) {
+		json_kv_int(j, "regs_per_thread", cu->regs_per_thread);
+		json_kv_int(j, "static_smem", cu->static_smem);
+		json_kv_int(j, "dynamic_smem", cu->dynamic_smem);
+		if (cu->local_mem_per_thread)
+			json_kv_int(j, "local_mem_per_thread", cu->local_mem_per_thread);
+		json_kv_int(j, "smem_carveout", cu->smem_carveout);
+		if (cu->graph_id) {
+			json_kv_uint(j, "graph_id", cu->graph_id);
+			json_kv_uint(j, "graph_node_id", cu->graph_node_id);
+		}
+		json_kv_uint(j, "channel_id", cu->channel_id);
+		json_kv_str(j, "channel_type", cuda_channel_type_str(cu->channel_type));
+		if (cu->cluster_x) {
+			json_subarr_start(j, "cluster");
+			json_arr_int(j, cu->cluster_x);
+			json_arr_int(j, cu->cluster_y);
+			json_arr_int(j, cu->cluster_z);
+			json_arr_end(j);
+		}
+	}
 	json_obj_end(j);
 }
 
