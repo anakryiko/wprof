@@ -752,6 +752,25 @@ the host process that owns the GPU context, not a thread running on the CPU.
 | `block`     | array of int | Block dimensions `[x, y, z]`         |
 | `corr_id`   | int          | Correlation ID (links to host API)   |
 
+Launch attributes (absent in data captured by older wprof versions):
+
+| Field                  | Type         | Description                                                                               |
+|------------------------|--------------|-------------------------------------------------------------------------------------------|
+| `regs_per_thread`      | int          | Registers per thread                                                                      |
+| `static_smem`          | int          | Static shared memory per block, bytes                                                     |
+| `dynamic_smem`         | int          | Dynamic shared memory per block, bytes                                                    |
+| `local_mem_per_thread` | int          | *(optional)* Local memory per thread, bytes; only when non-zero (usually register spills) |
+| `smem_carveout`        | int          | Per-SM shared memory carveout the kernel ran with, bytes (0: unknown)                     |
+| `graph_id`             | int          | *(optional)* CUDA graph ID; only for kernels launched from a CUDA graph                   |
+| `graph_node_id`        | int          | *(optional)* CUDA graph node ID; only for kernels launched from a CUDA graph              |
+| `channel_id`           | int          | Hardware channel (queue) the kernel was submitted to                                      |
+| `channel_type`         | string       | `"compute"`, `"async_memcpy"`, `"decomp"`, or `"unknown"`                                 |
+| `cluster`              | array of int | *(optional)* Thread block cluster dimensions `[x, y, z]`                                  |
+
+`graph_*`, `channel_*` and `cluster` need CUPTI from CUDA 12.0 or newer.
+With older CUPTI, `graph_*` and `cluster` are absent, `channel_id` is 0 and
+`channel_type` is `"unknown"`.
+
 ```json
 {
   "ts": 1.000250000,
@@ -764,7 +783,13 @@ the host process that owns the GPU context, not a thread running on the CPU.
   "stream_id": 7,
   "grid": [256, 1, 1],
   "block": [128, 1, 1],
-  "corr_id": 500
+  "corr_id": 500,
+  "regs_per_thread": 32,
+  "static_smem": 0,
+  "dynamic_smem": 0,
+  "smem_carveout": 32768,
+  "channel_id": 3,
+  "channel_type": "compute"
 }
 ```
 
