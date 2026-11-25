@@ -194,8 +194,9 @@ enum wprof_stat_id {
 	WSTAT_PYTRACE_DATA_SZ,
 	WSTAT_PYTORCH_DATA_SZ,
 
-	/* BPF-side resource stat, appended for compat (global + per-cpu) */
+	/* BPF-side resource stats, appended for compat (global + per-cpu) */
 	WSTAT_TASK_STORAGE_FALLBACKS,
+	WSTAT_SCRATCH_OVERFLOWS,
 
 	__WSTAT_CNT,
 };

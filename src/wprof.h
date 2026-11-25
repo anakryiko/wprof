@@ -119,6 +119,7 @@ struct wprof_bpf_stats {
 	u64 req_state_drops;
 	u64 pystacks_attempted;
 	u64 pystacks_found;
+	u64 scratch_overflows;
 };
 
 enum event_kind {
