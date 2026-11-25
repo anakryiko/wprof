@@ -14,14 +14,6 @@
 
 #include "strobelight/bpf_lib/python/include/structs.h"
 
-/* per-CPU scratch buffer for receiving pystacks data */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct pystacks_message);
-} wprof_pymsg_heap SEC(".maps");
-
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 struct cpu_state {
@@ -59,37 +51,70 @@ struct {
 } stats SEC(".maps");
 
 
-#define MAX_STACKS_PER_CPU 4
+#define SCRATCH_DEPTH 6
+
+enum scratch_pool {
+	SCRATCH_STACK_TRACE,
+	SCRATCH_PMU_VALS,
+	SCRATCH_PYMSG,
+	NR_SCRATCH_POOLS,
+};
+
+struct scratch_hdr {
+	u32 slot;
+	u32 sz;
+};
+
+_Static_assert(sizeof(struct scratch_hdr) == 8, "scratch data is expected at 8-byte offset");
+
+/* bit N set means slot N of the pool is in use on this CPU */
+struct scratch_masks {
+	u64 masks[NR_SCRATCH_POOLS];
+};
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__type(key, u32);
-	__type(value, struct stack_trace);
-	__uint(max_entries, MAX_STACKS_PER_CPU); /* maximum number of stack traces per event */
+	__type(value, struct scratch_masks);
+	__uint(max_entries, 1);
+} scratch_masks SEC(".maps");
+
+struct stack_trace_slot {
+	struct scratch_hdr hdr;
+	struct stack_trace st __attribute__((aligned(8)));
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, u32);
+	__type(value, struct stack_trace_slot);
+	__uint(max_entries, SCRATCH_DEPTH);
 } stack_trace_scratch SEC(".maps");
 
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__type(key, u32);
-	__type(value, u64);
-	__uint(max_entries, 1);
-} stack_trace_cur SEC(".maps");
-
-#define MAX_PERF_CTRS_PER_CPU 4
+struct perf_counters_slot {
+	struct scratch_hdr hdr;
+	struct perf_counters ctrs __attribute__((aligned(8)));
+};
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__type(key, u32);
-	__type(value, struct perf_counters);
-	__uint(max_entries, MAX_PERF_CTRS_PER_CPU); /* maximum number of nested PMU counter captures */
+	__type(value, struct perf_counters_slot);
+	__uint(max_entries, SCRATCH_DEPTH);
 } perf_ctrs_scratch SEC(".maps");
 
+struct pystacks_message_slot {
+	struct scratch_hdr hdr;
+	struct pystacks_message msg __attribute__((aligned(8)));
+};
+
+/* per-CPU scratch buffer for receiving pystacks data */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__type(key, u32);
-	__type(value, u64);
 	__uint(max_entries, 1);
-} perf_ctrs_cur SEC(".maps");
+	__type(key, u32);
+	__type(value, struct pystacks_message_slot);
+} wprof_pymsg_heap SEC(".maps");
 
 #define inc_stat(stat) ({							\
 	u64 __s = 0;								\
@@ -511,6 +536,87 @@ static void __rb_event_submit(void *arg)
 	bpf_ringbuf_submit_dynptr(&ctx->dptr, flags);
 }
 
+static __always_inline struct scratch_hdr *scratch_hdr(const void *data)
+{
+	return (void *)data - sizeof(struct scratch_hdr);
+}
+
+static __always_inline u32 scratch_sz(const void *data)
+{
+	return data ? scratch_hdr(data)->sz : 0;
+}
+
+static __always_inline void scratch_slot_put(u64 *mask, u32 slot)
+{
+	barrier();
+	__c11_atomic_fetch_and((_Atomic u64 *)mask, ~(1ULL << slot), __ATOMIC_RELAXED);
+}
+
+static __always_inline int scratch_slot_get_slow(u64 *mask, u64 old, int depth)
+{
+	struct wprof_bpf_stats *s;
+	u64 cur, free;
+
+	for (int i = 1; i < depth; i++) {
+		/* lowest clear bit */
+		free = ~old & (old + 1);
+		if (free >> depth)
+			break;
+		cur = __sync_fetch_and_or(mask, free);
+		if (!(cur & free))
+			return __builtin_ctzll(free);
+		old |= cur;
+	}
+
+	/* we ran out of per-CPU scratch slots due to nesting */
+	s = bpf_map_lookup_elem(&stats, &zero);
+	if (s)
+		__sync_fetch_and_add(&s->scratch_overflows, 1);
+	return -1;
+}
+
+static __always_inline void *scratch_get(void *map, enum scratch_pool pool, int depth)
+{
+	struct scratch_masks *m;
+	struct scratch_hdr *hdr;
+	u64 *mask, old;
+	int slot;
+
+	m = bpf_map_lookup_elem(&scratch_masks, &zero);
+	if (!m)
+		return NULL; /* shouldn't happen */
+
+	mask = &m->masks[pool];
+	old = __sync_fetch_and_or(mask, 1);
+	slot = (old & 1) ? scratch_slot_get_slow(mask, old, depth) : zero;
+	if (slot < 0)
+		return NULL;
+
+	hdr = bpf_map_lookup_elem(map, &slot);
+	if (!hdr) {
+		scratch_slot_put(mask, slot);
+		return NULL; /* shouldn't happen */
+	}
+
+	hdr->slot = slot;
+	hdr->sz = 0;
+	return (void *)hdr + sizeof(*hdr);
+}
+
+static __always_inline void scratch_put(enum scratch_pool pool, void *data)
+{
+	struct scratch_masks *m;
+
+	if (!data)
+		return;
+
+	m = bpf_map_lookup_elem(&scratch_masks, &zero);
+	if (!m)
+		return; /* shouldn't happen */
+
+	scratch_slot_put(&m->masks[pool], scratch_hdr(data)->slot);
+}
+
 static void __capture_perf_counters(struct perf_counters *c, struct perf_counters *prev_c, int cpu)
 {
 	struct bpf_perf_event_value perf_val;
@@ -540,44 +646,22 @@ static void __capture_perf_counters(struct perf_counters *c, struct perf_counter
 static struct perf_counters *capture_perf_counters(struct perf_counters *prev_c, int cpu)
 {
 	struct perf_counters *c;
-	int *ctrs_cnt;
 
 	if (perf_ctr_cnt == 0)
 		return NULL;
 
-	ctrs_cnt = bpf_map_lookup_elem(&perf_ctrs_cur, &zero);
-	if (!ctrs_cnt)
-		return NULL; /* shouldn't happen */
-
-	/* check if we ran out of per-CPU scratch buffer for counters due to interrupts nesting */
-	int idx = __sync_fetch_and_add(ctrs_cnt, 1);
-	if (idx + 1 > MAX_PERF_CTRS_PER_CPU) {
-		__sync_fetch_and_add(ctrs_cnt, -1);
+	c = scratch_get(&perf_ctrs_scratch, SCRATCH_PMU_VALS, SCRATCH_DEPTH);
+	if (!c)
 		return NULL;
-	}
-
-	c = bpf_map_lookup_elem(&perf_ctrs_scratch, &idx);
-	if (!c) {
-		__sync_fetch_and_add(ctrs_cnt, -1);
-		return NULL; /* shouldn't happen */
-	}
 
 	__capture_perf_counters(c, prev_c, cpu);
+	scratch_hdr(c)->sz = perf_ctr_cnt * sizeof(struct pmu_val);
 	return c;
 }
 
 static __always_inline void put_perf_counters(struct perf_counters *c)
 {
-	int *ctrs_cnt;
-
-	if (!c)
-		return;
-
-	ctrs_cnt = bpf_map_lookup_elem(&perf_ctrs_cur, &zero);
-	if (!ctrs_cnt)
-		return; /* shouldn't happen */
-
-	__sync_fetch_and_add(ctrs_cnt, -1);
+	scratch_put(SCRATCH_PMU_VALS, c);
 }
 
 static void __capture_stack_trace(void *ctx, struct task_struct *task, struct stack_trace *st,
@@ -608,65 +692,43 @@ static void __capture_stack_trace(void *ctx, struct task_struct *task, struct st
 	st->ustack_sz = bpf_get_task_stack(task, (void *)st->addrs + off, sizeof(st->addrs) / 2, BPF_F_USER_STACK);
 }
 
-static struct stack_trace *__grab_stack_trace(void *ctx, struct task_struct *task,
-					      enum stack_trace_kind kind, bool user_only,
-					      size_t *sz)
+static __always_inline struct stack_trace *__grab_stack_trace(void *ctx, struct task_struct *task,
+							      enum stack_trace_kind kind, bool user_only)
 {
 	struct stack_trace *st;
-	int *st_cnt;
 
-	st_cnt = bpf_map_lookup_elem(&stack_trace_cur, &zero);
-	if (!st_cnt)
-		return *sz = 0, NULL; /* shouldn't happen */
-
-	/* check if we ran out of per-CPU scratch buffer for stacks due to interrupts nesting */
-	int idx = __sync_fetch_and_add(st_cnt, 1);
-	if (idx + 1 > MAX_STACKS_PER_CPU) {
-		__sync_fetch_and_add(st_cnt, -1);
-		return *sz = 0, NULL;
-	}
-
-	st = bpf_map_lookup_elem(&stack_trace_scratch, &idx);
-	if (!st) {
-		__sync_fetch_and_add(st_cnt, -1);
-		return *sz = 0, NULL; /* shouldn't happen */
-	}
+	st = scratch_get(&stack_trace_scratch, SCRATCH_STACK_TRACE, SCRATCH_DEPTH);
+	if (!st)
+		return NULL;
 
 	__capture_stack_trace(ctx, task, st, kind, user_only);
-	*sz = (st->kstack_sz < 0 ? 0 : st->kstack_sz) +
-	       (st->ustack_sz < 0 ? 0 : st->ustack_sz) +
-	       offsetof(struct stack_trace, addrs);
+	scratch_hdr(st)->sz = (st->kstack_sz < 0 ? 0 : st->kstack_sz) +
+			      (st->ustack_sz < 0 ? 0 : st->ustack_sz) +
+			      offsetof(struct stack_trace, addrs);
 	return st;
 }
 
 static __always_inline struct stack_trace *grab_stack_trace(void *ctx, struct task_struct *task,
-							    enum stack_trace_kind kind, size_t *sz)
+							    enum stack_trace_kind kind)
 {
-	return __grab_stack_trace(ctx, task, kind, false /*!user_only*/, sz);
+	return __grab_stack_trace(ctx, task, kind, false /*!user_only*/);
 }
 
 static __always_inline struct stack_trace *grab_stack_trace_user(void *ctx, struct task_struct *task,
-								 enum stack_trace_kind kind, size_t *sz)
+								 enum stack_trace_kind kind)
 {
-	return __grab_stack_trace(ctx, task, kind, true /*user_only*/, sz);
+	return __grab_stack_trace(ctx, task, kind, true /*user_only*/);
 }
 
 static __always_inline void put_stack_trace(struct stack_trace *tr)
 {
-	int *st_cnt;
-
-	if (!tr)
-		return;
-
-	st_cnt = bpf_map_lookup_elem(&stack_trace_cur, &zero);
-	if (!st_cnt)
-		return; /* shouldn't happen */
-
-	__sync_fetch_and_add(st_cnt, -1);
+	scratch_put(SCRATCH_STACK_TRACE, tr);
 }
 
-static int emit_stack_trace(struct stack_trace *t, size_t sz, struct bpf_dynptr *dptr, size_t offset)
+static int emit_stack_trace(struct stack_trace *t, struct bpf_dynptr *dptr, size_t offset)
 {
+	u32 sz = scratch_sz(t);
+
 	if (sz == 0)
 		return -ENODATA;
 	barrier_var(sz);
@@ -677,7 +739,12 @@ static int emit_stack_trace(struct stack_trace *t, size_t sz, struct bpf_dynptr 
 
 static int emit_pmu_values(struct perf_counters *c, struct bpf_dynptr *dptr, size_t offset)
 {
-	return bpf_dynptr_write(dptr, offset, c->ctr, perf_ctr_cnt * sizeof(struct pmu_val), 0);
+	u32 sz = scratch_sz(c);
+
+	barrier_var(sz);
+	if (sz > sizeof(*c))
+		return -E2BIG; /* shouldn't ever happen */
+	return bpf_dynptr_write(dptr, offset, c->ctr, sz, 0);
 }
 
 static __always_inline bool init_wprof_event(struct wprof_event *e, u32 sz, enum event_kind kind, u64 ts, struct task_struct *p)
@@ -782,12 +849,14 @@ static u32 task_infos_emit(struct task_infos *tis, struct bpf_dynptr *dptr, u64 
 	return ((1 << tis->cnt) - 1) << EF_TASK_INFO_SHIFT;
 }
 
-static int emit_pystacks(struct pystacks_message *pymsg, int py_sz, struct bpf_dynptr *dptr, size_t offset)
+static int emit_pystacks(struct pystacks_message *pymsg, struct bpf_dynptr *dptr, size_t offset)
 {
-	if (py_sz <= 0)
+	u32 py_sz = scratch_sz(pymsg);
+
+	if (py_sz == 0)
 		return -ENODATA;
 	barrier_var(py_sz);
-	if (py_sz > (int)sizeof(*pymsg))
+	if (py_sz > sizeof(*pymsg))
 		return -E2BIG;
 	return bpf_dynptr_write(dptr, offset, pymsg, py_sz, 0);
 }
@@ -795,23 +864,29 @@ static int emit_pystacks(struct pystacks_message *pymsg, int py_sz, struct bpf_d
 int pystacks_read_stacks(void *bpf_ctx, struct task_struct *task,
 			 struct pystacks_message *py_msg_buffer);
 
-static struct pystacks_message *capture_pystack(void *ctx, struct task_struct *task, int *py_sz)
+static __always_inline struct pystacks_message *capture_pystack(void *ctx, struct task_struct *task)
 {
-	int key = 0;
-	struct pystacks_message *pymsg = bpf_map_lookup_elem(&wprof_pymsg_heap, &key);
-	if (!pymsg) {
-		*py_sz = 0;
+	struct pystacks_message *pymsg;
+	int sz;
+
+	pymsg = scratch_get(&wprof_pymsg_heap, SCRATCH_PYMSG, 1);
+	if (!pymsg)
+		return NULL;
+
+	sz = pystacks_read_stacks(ctx, task, pymsg);
+	if (sz <= 0) {
+		scratch_put(SCRATCH_PYMSG, pymsg);
 		return NULL;
 	}
 
-	int sz = pystacks_read_stacks(ctx, task, pymsg);
-	if (sz > 0) {
-		*py_sz = sz;
-		(void)inc_stat(pystacks_found);
-	} else {
-		*py_sz = 0;
-	}
+	scratch_hdr(pymsg)->sz = sz;
+	(void)inc_stat(pystacks_found);
 	return pymsg;
+}
+
+static __always_inline void put_pystack(struct pystacks_message *pymsg)
+{
+	scratch_put(SCRATCH_PYMSG, pymsg);
 }
 
 void emit_scx_dsq_event(u64 end_ts, struct task_struct *task, struct task_state *s)
@@ -848,18 +923,18 @@ int wprof_timer_tick(void *ctx)
 	struct wprof_event *e;
 	struct bpf_dynptr *dptr;
 	struct stack_trace *tr = NULL;
-	size_t tr_sz = 0;
 	size_t fix_sz = EV_SZ(timer);
 
 	if (requested_stack_traces & ST_TIMER)
-		tr = grab_stack_trace(ctx, NULL, ST_TIMER, &tr_sz);
+		tr = grab_stack_trace(ctx, NULL, ST_TIMER);
+	size_t tr_sz = scratch_sz(tr);
 
 	struct pystacks_message *pymsg = NULL;
-	int py_sz = 0;
 	if (capture_pystacks) {
 		(void)inc_stat(pystacks_attempted);
-		pymsg = capture_pystack(ctx, cur, &py_sz);
+		pymsg = capture_pystack(ctx, cur);
 	}
+	size_t py_sz = scratch_sz(pymsg);
 
 	DEF_TASK_INFOS(tis, 1);
 	task_infos_init(&tis.infos);
@@ -868,17 +943,18 @@ int wprof_timer_tick(void *ctx)
 
 	emit_task_event_dyn(e, dptr, fix_sz, tr_sz + py_sz + tasks_sz, EV_TIMER, now_ts, cur) {
 		if (tr) {
-			emit_stack_trace(tr, tr_sz, dptr, fix_sz);
+			emit_stack_trace(tr, dptr, fix_sz);
 			e->flags |= ST_TIMER;
 		}
-		if (pymsg && py_sz) {
-			emit_pystacks(pymsg, py_sz, dptr, fix_sz + tr_sz);
+		if (pymsg) {
+			emit_pystacks(pymsg, dptr, fix_sz + tr_sz);
 			e->flags |= EF_PYSTACK;
 		}
 		if (tasks_sz)
 			e->flags |= task_infos_emit(&tis.infos, dptr, fix_sz + tr_sz + py_sz);
 	}
 
+	put_pystack(pymsg);
 	put_stack_trace(tr);
 
 	return 0;
@@ -895,19 +971,19 @@ int wprof_pmu_event(struct bpf_perf_event_data *ctx)
 		return 0;
 
 	struct perf_counters *pmu_vals = capture_perf_counters(NULL, cpu);
-	size_t pmu_sz = pmu_vals ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_vals);
 
 	struct stack_trace *tr = NULL;
-	size_t tr_sz = 0;
 	if (requested_stack_traces & ST_PMU)
-		tr = grab_stack_trace(ctx, NULL, ST_PMU, &tr_sz);
+		tr = grab_stack_trace(ctx, NULL, ST_PMU);
+	size_t tr_sz = scratch_sz(tr);
 
 	struct pystacks_message *pymsg = NULL;
-	int py_sz = 0;
 	if (capture_pystacks) {
 		(void)inc_stat(pystacks_attempted);
-		pymsg = capture_pystack(ctx, cur, &py_sz);
+		pymsg = capture_pystack(ctx, cur);
 	}
+	size_t py_sz = scratch_sz(pymsg);
 
 	struct wprof_event *e;
 	struct bpf_dynptr *dptr;
@@ -927,17 +1003,18 @@ int wprof_pmu_event(struct bpf_perf_event_data *ctx)
 			e->flags |= EF_PMU_VALS;
 		}
 		if (tr) {
-			emit_stack_trace(tr, tr_sz, dptr, fix_sz + pmu_sz);
+			emit_stack_trace(tr, dptr, fix_sz + pmu_sz);
 			e->flags |= ST_PMU;
 		}
-		if (pymsg && py_sz) {
-			emit_pystacks(pymsg, py_sz, dptr, fix_sz + pmu_sz + tr_sz);
+		if (pymsg) {
+			emit_pystacks(pymsg, dptr, fix_sz + pmu_sz + tr_sz);
 			e->flags |= EF_PYSTACK;
 		}
 		if (tasks_sz)
 			e->flags |= task_infos_emit(&tis.infos, dptr, fix_sz + pmu_sz + tr_sz + py_sz);
 	}
 
+	put_pystack(pymsg);
 	put_stack_trace(tr);
 	put_perf_counters(pmu_vals);
 
@@ -965,25 +1042,25 @@ int BPF_PROG(wprof_task_switch,
 		return 0;
 
 	struct perf_counters *pmu_vals = capture_perf_counters(NULL, cpu);
-	size_t pmu_sz = pmu_vals ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_vals);
 
 	u32 packed_state = pack_task_state(prev_state, prev, preempt);
 	sprev->last_task_state = packed_state;
 
 	struct bpf_dynptr *dptr;
 	struct stack_trace *tr_out = NULL;
-	size_t tr_out_sz = 0;
 	size_t fix_sz = EV_SZ(swtch);
 
 	if (requested_stack_traces & ST_OFFCPU)
-		tr_out = grab_stack_trace(ctx, NULL, ST_OFFCPU, &tr_out_sz);
+		tr_out = grab_stack_trace(ctx, NULL, ST_OFFCPU);
+	size_t tr_out_sz = scratch_sz(tr_out);
 
 	struct pystacks_message *pymsg = NULL;
-	int py_sz = 0;
 	if (capture_pystacks) {
 		(void)inc_stat(pystacks_attempted);
-		pymsg = capture_pystack(ctx, prev, &py_sz);
+		pymsg = capture_pystack(ctx, prev);
 	}
+	size_t py_sz = scratch_sz(pymsg);
 
 	int scx_layer_id = -1;
 	u64 scx_dsq_id = 0;
@@ -1015,17 +1092,18 @@ int BPF_PROG(wprof_task_switch,
 			e->flags |= EF_PMU_VALS;
 		}
 		if (tr_out) {
-			emit_stack_trace(tr_out, tr_out_sz, dptr, fix_sz + pmu_sz);
+			emit_stack_trace(tr_out, dptr, fix_sz + pmu_sz);
 			e->flags |= ST_OFFCPU;
 		}
-		if (pymsg && py_sz) {
-			emit_pystacks(pymsg, py_sz, dptr, fix_sz + pmu_sz + tr_out_sz);
+		if (pymsg) {
+			emit_pystacks(pymsg, dptr, fix_sz + pmu_sz + tr_out_sz);
 			e->flags |= EF_PYSTACK;
 		}
 		if (tasks_sz)
 			e->flags |= task_infos_emit(&tis.infos, dptr, fix_sz + pmu_sz + tr_out_sz + py_sz);
 	}
 
+	put_pystack(pymsg);
 	put_stack_trace(tr_out);
 	put_perf_counters(pmu_vals);
 
@@ -1137,11 +1215,11 @@ static __always_inline int handle_waking(void *ctx, struct task_struct *p, enum 
 	struct wprof_event *e;
 	struct bpf_dynptr *dptr;
 	struct stack_trace *tr = NULL;
-	size_t dyn_sz = 0;
 	size_t fix_sz = EV_SZ(waking);
 
 	if (requested_stack_traces & ST_WAKER)
-		tr = grab_stack_trace(ctx, NULL, ST_WAKER, &dyn_sz);
+		tr = grab_stack_trace(ctx, NULL, ST_WAKER);
+	size_t dyn_sz = scratch_sz(tr);
 
 	DEF_TASK_INFOS(tis, 2);
 	task_infos_init(&tis.infos);
@@ -1155,7 +1233,7 @@ static __always_inline int handle_waking(void *ctx, struct task_struct *p, enum 
 		e->waking.target_cpu = wprof_task_cpu(p);
 		e->waking.flags = cur_irqctx_flags();
 		if (tr) {
-			emit_stack_trace(tr, dyn_sz, dptr, fix_sz);
+			emit_stack_trace(tr, dptr, fix_sz);
 			e->flags |= ST_WAKER;
 		}
 		if (tasks_sz)
@@ -1393,7 +1471,7 @@ static int handle_hardirq(u64 now_ts, struct task_struct *task,
 		return 0;
 
 	struct perf_counters *pmu_delta = capture_perf_counters(&s->ctrs, cpu);
-	size_t pmu_sz = pmu_delta ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_delta);
 
 	struct bpf_dynptr *dptr;
 	size_t fix_sz = EV_SZ(hardirq);
@@ -1468,7 +1546,7 @@ static int handle_softirq(u64 now_ts, struct task_struct *task, int vec_nr, bool
 		return 0;
 
 	struct perf_counters *pmu_delta = capture_perf_counters(&s->ctrs, cpu);
-	size_t pmu_sz = pmu_delta ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_delta);
 
 	struct bpf_dynptr *dptr;
 	size_t fix_sz = EV_SZ(softirq);
@@ -1568,7 +1646,7 @@ static int handle_workqueue(u64 now_ts, struct task_struct *task, struct work_st
 		return 0;
 
 	struct perf_counters *pmu_delta = capture_perf_counters(&s->ctrs, cpu);
-	size_t pmu_sz = pmu_delta ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_delta);
 
 	struct bpf_dynptr *dptr;
 	size_t fix_sz = EV_SZ(wq);
@@ -1709,7 +1787,7 @@ static int handle_ipi(u64 now_ts, struct task_struct *task, enum wprof_ipi_kind 
 		return 0;
 
 	struct perf_counters *pmu_delta = capture_perf_counters(&s->ctrs, cpu);
-	size_t pmu_sz = pmu_delta ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_delta);
 
 	struct bpf_dynptr *dptr;
 	size_t fix_sz = EV_SZ(ipi);
@@ -1994,11 +2072,11 @@ int BPF_USDT(wprof_req_ctx, u64 req_id, const char *endpoint, enum wprof_req_eve
 	struct perf_counters *pmu_vals = NULL;
 	if (capture_req_ctxs_pmu)
 		pmu_vals = capture_perf_counters(NULL, bpf_get_smp_processor_id());
-	size_t pmu_sz = pmu_vals ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_vals);
 
-	size_t tr_sz = 0;
 	if (requested_stack_traces & ST_REQ)
-		tr = grab_stack_trace_user(ctx, NULL, ST_REQ, &tr_sz);
+		tr = grab_stack_trace_user(ctx, NULL, ST_REQ);
+	size_t tr_sz = scratch_sz(tr);
 
 	DEF_TASK_INFOS(tis, 1);
 	task_infos_init(&tis.infos);
@@ -2016,7 +2094,7 @@ int BPF_USDT(wprof_req_ctx, u64 req_id, const char *endpoint, enum wprof_req_eve
 			e->flags |= EF_PMU_VALS;
 		}
 		if (tr) {
-			emit_stack_trace(tr, tr_sz, dptr, fix_sz + pmu_sz);
+			emit_stack_trace(tr, dptr, fix_sz + pmu_sz);
 			e->flags |= ST_REQ;
 		}
 		if (tasks_sz)
@@ -2155,7 +2233,7 @@ int BPF_USDT(wprof_req_task_dequeue,
 	struct perf_counters *pmu_vals = NULL;
 	if (capture_req_tasks_pmu)
 		pmu_vals = capture_perf_counters(NULL, bpf_get_smp_processor_id());
-	size_t pmu_sz = pmu_vals ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_vals);
 
 	DEF_TASK_INFOS(tis, 1);
 	task_infos_init(&tis.infos);
@@ -2201,7 +2279,7 @@ int BPF_USDT(wprof_req_task_stats,
 	struct perf_counters *pmu_vals = NULL;
 	if (capture_req_tasks_pmu)
 		pmu_vals = capture_perf_counters(NULL, bpf_get_smp_processor_id());
-	size_t pmu_sz = pmu_vals ? perf_ctr_cnt * sizeof(struct pmu_val) : 0;
+	size_t pmu_sz = scratch_sz(pmu_vals);
 
 	DEF_TASK_INFOS(tis, 1);
 	task_infos_init(&tis.infos);
@@ -2240,11 +2318,11 @@ int BPF_USDT(wprof_cuda_call, int domain, int cbid, __u32 corr_id)
 	struct wprof_event *e;
 	struct bpf_dynptr *dptr;
 	struct stack_trace *tr = NULL;
-	size_t dyn_sz = 0;
 	size_t fix_sz = EV_SZ(cuda_call);
 
 	if (requested_stack_traces & ST_CUDA)
-		tr = grab_stack_trace_user(ctx, NULL, ST_CUDA, &dyn_sz);
+		tr = grab_stack_trace_user(ctx, NULL, ST_CUDA);
+	size_t dyn_sz = scratch_sz(tr);
 
 	DEF_TASK_INFOS(tis, 1);
 	task_infos_init(&tis.infos);
@@ -2256,7 +2334,7 @@ int BPF_USDT(wprof_cuda_call, int domain, int cbid, __u32 corr_id)
 		e->cuda_call.cbid = cbid;
 		e->cuda_call.corr_id = corr_id;
 		if (tr) {
-			emit_stack_trace(tr, dyn_sz, dptr, fix_sz);
+			emit_stack_trace(tr, dptr, fix_sz);
 			e->flags |= ST_CUDA;
 		}
 		if (tasks_sz)
@@ -2514,13 +2592,13 @@ out_arg:
 	}
 
 	struct stack_trace *tr = NULL;
-	size_t tr_sz = 0;
 	if ((cfg->flags & UTRACE_FL_CAPTURE_STACK) && (requested_stack_traces & ST_UTRACE)) {
 		if (flags & UTRACE_PF_KERNEL)
-			tr = grab_stack_trace(ctx, NULL, ST_UTRACE, &tr_sz);
+			tr = grab_stack_trace(ctx, NULL, ST_UTRACE);
 		else
-			tr = grab_stack_trace_user(ctx, NULL, ST_UTRACE, &tr_sz);
+			tr = grab_stack_trace_user(ctx, NULL, ST_UTRACE);
 	}
+	size_t tr_sz = scratch_sz(tr);
 
 	enum event_kind ev_kind;
 	switch (cfg->event_type) {
@@ -2545,7 +2623,7 @@ out_arg:
 		__builtin_memcpy(e->utrace.arg_len, scratch->arg_lens, sizeof(scratch->arg_lens));
 
 		if (tr) {
-			emit_stack_trace(tr, tr_sz, dptr, fix_sz);
+			emit_stack_trace(tr, dptr, fix_sz);
 			e->flags |= ST_UTRACE;
 		}
 
