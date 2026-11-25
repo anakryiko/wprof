@@ -197,6 +197,7 @@ enum wprof_stat_id {
 	/* BPF-side resource stats, appended for compat (global + per-cpu) */
 	WSTAT_TASK_STORAGE_FALLBACKS,
 	WSTAT_SCRATCH_OVERFLOWS,
+	WSTAT_UTRACE_DROPS,
 
 	__WSTAT_CNT,
 };
