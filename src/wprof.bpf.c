@@ -57,6 +57,7 @@ enum scratch_pool {
 	SCRATCH_STACK_TRACE,
 	SCRATCH_PMU_VALS,
 	SCRATCH_PYMSG,
+	SCRATCH_UTRACE,
 	NR_SCRATCH_POOLS,
 };
 
@@ -2361,12 +2362,22 @@ struct utrace_scratch {
 	char buf[UTRACE_SCRATCH_SZ];
 };
 
+struct utrace_scratch_slot {
+	struct scratch_hdr hdr;
+	struct utrace_scratch scratch __attribute__((aligned(8)));
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__type(key, u32);
-	__type(value, struct utrace_scratch);
-	__uint(max_entries, 1);
+	__type(value, struct utrace_scratch_slot);
+	__uint(max_entries, SCRATCH_DEPTH);
 } utrace_scratch SEC(".maps");
+
+static __always_inline void put_utrace_scratch(struct utrace_scratch *scratch)
+{
+	scratch_put(SCRATCH_UTRACE, scratch);
+}
 
 static int utrace_read_arg_pt_regs(struct pt_regs *regs, int idx, u64 *value)
 {
@@ -2523,9 +2534,11 @@ static __always_inline int utrace_handle_probe(void *ctx, enum utrace_handler_fl
 	if (arg_cnt > MAX_UTRACE_ARGS)
 		arg_cnt = MAX_UTRACE_ARGS;
 
-	struct utrace_scratch *scratch = bpf_map_lookup_elem(&utrace_scratch, &zero);
-	if (!scratch)
+	struct utrace_scratch *scratch = scratch_get(&utrace_scratch, SCRATCH_UTRACE, SCRATCH_DEPTH);
+	if (!scratch) {
+		(void)inc_stat(utrace_drops);
 		return 0;
+	}
 
 	u32 scratch_off = zero;
 	struct bpf_dynptr scratch_dptr;
@@ -2636,6 +2649,7 @@ out_arg:
 	}
 
 	put_stack_trace(tr);
+	put_utrace_scratch(scratch);
 
 	return 0;
 }

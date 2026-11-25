@@ -658,6 +658,7 @@ skip_rusage:
 	u64 task_fallbacks = wstat(s, WSTAT_TASK_STORAGE_FALLBACKS, 0);
 	u64 req_drops = wstat(s, WSTAT_REQ_STATE_DROPS, 0);
 	u64 scratch_overflows = wstat(s, WSTAT_SCRATCH_OVERFLOWS, 0);
+	u64 utrace_drops = wstat(s, WSTAT_UTRACE_DROPS, 0);
 
 	if (env.emit_stats) {
 		if (task_drops || task_fallbacks) {
@@ -671,6 +672,8 @@ skip_rusage:
 		eprintf("!!! Request state drops: %llu\n", req_drops);
 	if (scratch_overflows)
 		eprintf("!!! Per-CPU scratch overflows: %llu\n", scratch_overflows);
+	if (utrace_drops)
+		eprintf("!!! Utrace drops: %llu\n", utrace_drops);
 
 	for (int i = 0; i < s->prog_cnt; i++) {
 		u64 rec_misses = wstat(s, WSTAT_PROG_RECURSION_MISSES, 1 + i);
