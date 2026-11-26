@@ -202,6 +202,9 @@ class Sh(ExitStack):
         kwargs.setdefault("dir", "/tmp")
         return Path(self.enter_context(TemporaryDirectory(**kwargs)))
 
+    def modprobe(self, module: str) -> None:
+        subprocess.run(privileged(["modprobe", module]), check=True, timeout=10)
+
     def fork(self, function: Callable[..., object], *args: Any, **kwargs: Any) -> BaseProcess:
         # Fork preserves local functions and inherited sockets.
         process = multiprocessing.get_context("fork").Process(target=function, args=args, kwargs=kwargs)
@@ -215,7 +218,8 @@ class Sh(ExitStack):
         self.callback(kill, process)
         return process
 
-    def wprof(self, parameters: str, **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
+    def wprof(self, parameters: str, *, no_dwarf: bool = False,
+              **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
         artifacts = Artifacts(self.directory, self.count)
         self.count += 1
         recording = self.enter_context(NamedTemporaryFile(
@@ -230,15 +234,16 @@ class Sh(ExitStack):
         # Substitute after tokenization so spaces and shell metacharacters
         # in values stay inside one argument.
         args = [Template(arg).substitute(values) for arg in shlex.split(parameters)]
-        command = "exec " + shlex.join(privileged([str(self.binary), *args]))
+        wrapper = [str(TEST_DIR / "ci/without-vmlinux.sh")] if no_dwarf else []
+        command = "exec " + shlex.join(privileged([*wrapper, str(self.binary), *args]))
         with artifacts.stdout_path.open("w") as stdout, artifacts.stderr_path.open("w") as stderr:
             process = self.shell(command, stdout=stdout, stderr=stderr)
         return process, artifacts
 
-    def wprof_capture_json(self, parameters: str, *, timeout: float = 60, check: bool = True,
+    def wprof_capture_json(self, parameters: str, *, timeout: float = 60, no_dwarf: bool = False, check: bool = True,
                            **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
         """Capture data and JSON, raising on a nonzero exit status unless check=False."""
-        process, artifacts = self.wprof("-D $data -J $json " + parameters, **substitutions)
+        process, artifacts = self.wprof("-D $data -J $json " + parameters, no_dwarf=no_dwarf, **substitutions)
         status = process.wait(timeout=timeout)
         if check and status != 0:
             raise AssertionError(f"wprof exited with status {status}\n{artifacts.stderr}")
