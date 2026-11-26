@@ -160,7 +160,7 @@ def kernel_call_offset(caller: str, callee: str) -> int:
 # - k:vfs_write fires on write() and on both zero-byte and one-byte pwrite().
 # - A probe at the call to __fsnotify_parent fires only on the one-byte pwrite().
 # - The offset probe warns once about skipped inline copies of vfs_write.
-@test
+@test(requires=["vfs-write-inlined"])
 def kprobe_offsets(sh: Sh) -> None:
     offset = kernel_call_offset("vfs_write", "__fsnotify_parent")
     # A successful *nonempty* write to the watched file takes this path:
@@ -376,7 +376,7 @@ def pwrite_workload() -> None:
 # - k:func(arg:2) fires only for standalone calls and warns about skipped inline sites.
 # - kret:func emits one return event per standalone call and warns once about skipped inline sites.
 # - kspan:func emits an entry and exit per standalone call and warns once about skipped inline sites.
-@test
+@test(requires=["vfs-write-inlined"])
 def kprobe_inlined_and_standalone_events(sh: Sh) -> None:
     # On the vfs-write-inlined kernel these syscalls reach different copies.
     #   write(2)  -> ksys_write    -> vfs_write (inlined)
@@ -435,7 +435,7 @@ def kprobe_inlined_and_standalone_events(sh: Sh) -> None:
 
 # - write() stacks end in __x64_sys_write for the inlined vfs_write call.
 # - pwrite() stacks end in vfs_write for the standalone call.
-@test
+@test(requires=["vfs-write-inlined"])
 def kprobe_inlined_and_standalone_stacks(sh: Sh) -> None:
     writer = sh.fork(write_workload)
     pwriter = sh.fork(pwrite_workload)
