@@ -2,6 +2,7 @@
 """Kernel test harness using only the Python standard library."""
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, chdir, contextmanager
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatchcase
@@ -13,6 +14,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from types import SimpleNamespace
 from typing import Any, IO, TypeVar
 import argparse
+import asyncio
 import difflib
 import gzip
 import importlib.util
@@ -21,6 +23,7 @@ import json
 import logging
 import multiprocessing
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -40,18 +43,20 @@ def privileged(command):
     return command if os.geteuid() == 0 else ["sudo", "-n", *command]
 
 
-def kill(process):
+def kill(process, *, as_root: bool = True):
     if isinstance(process, subprocess.Popen):
         if process.poll() is not None:
             return
+        # Processes have their own process group. The profiler may run through
+        # sudo, while VNG and its children belong to the host user.
         command = ["kill", "-TERM", "--", f"-{process.pid}"]
-        subprocess.run(privileged(command),
+        subprocess.run(privileged(command) if as_root else command,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             command = ["kill", "-KILL", "--", f"-{process.pid}"]
-            subprocess.run(privileged(command),
+            subprocess.run(privileged(command) if as_root else command,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             process.wait(timeout=5)
     else:
@@ -222,6 +227,10 @@ class Sh(ExitStack):
               **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
         artifacts = Artifacts(self.directory, self.count)
         self.count += 1
+        # Put wprof's raw output in /tmp. Can't use `self.directory`
+        # because wprof memory maps the output file, while VM
+        # runners mount the test directory via 9p protocol and mmap
+        # is not available.
         recording = self.enter_context(NamedTemporaryFile(
             dir="/tmp",
             prefix=f"wprof-{self.directory.name}-{artifacts.count}-",
@@ -322,16 +331,19 @@ class RunReport:
         self.keep_artifacts = keep_artifacts
         self.data = ReportData()
         self.start = time.monotonic()
+        self.boot_uptime = None
 
     def write(self):
         if self.path:
             write_report(self.path, self.data)
 
     def begin(self, name: str, directory: Path) -> TestResult:
+        if self.boot_uptime is None:
+            self.boot_uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
         self.test_start = time.monotonic()
         record = TestResult(name=name, artifacts=str(directory.relative_to(self.artifact_root)))
         self.data.results.append(record)
-        # Leave an incomplete record if the process dies during this test.
+        # Leave an incomplete record if the process or VM dies during this test.
         self.write()
         return record
 
@@ -361,7 +373,8 @@ class RunReport:
         self.data.complete = True
         self.write()
         if verbose():
-            print(f"{len(self.data.results)} tests, done in {time.monotonic() - self.start:.2f}s")
+            boot = f"{self.boot_uptime:.2f}s" if self.boot_uptime is not None else "n/a"
+            print(f"{len(self.data.results)} tests, done in {time.monotonic() - self.start:.2f}s (boot {boot})")
         return int(self.data.failed())
 
 
@@ -428,6 +441,118 @@ def run_test(name, binary, run_dir, report):
     report.end(record)
 
 
+def hugetlb_available() -> bool:
+    info = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+    return int(info.get("HugePages_Total", "0")) > 0
+
+
+def start_vm(options: argparse.Namespace, vm_id: int, shared_dir: Path,
+             guest_command: list[str], *, kernel: Path, hugetlb: bool) -> subprocess.Popen[str]:
+    shared_dir = shared_dir.resolve()
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    # Convert RAM amount from <float> Gb to <int> Mb.
+    memory = f"{int(options.vm_memory * 1024)}M"
+    # vng passes the image path through a shell when invoking virtme-run.
+    command = [
+        "vng",
+        "--run", shlex.quote(str(kernel.resolve())),
+        "--user", "root",
+        "--name", f"wprof-vm{vm_id}",
+        "--cpus", str(options.vm_cpus),
+        "--memory", memory,
+        "--disable-microvm",
+        "--cwd", str(Path.cwd()),
+        "--rwdir", f"{shared_dir}={shared_dir}",
+    ]
+    # Use the same machine with and without hugepage backing.
+    qemu_opts = ["-machine", "q35"]
+    # Empyrical data shows that on (some?) hosts with huge pages pool
+    # VM boot is much faster (4x times) if `hugetlb=on` option is
+    # passed to QEMU.
+    if hugetlb:
+        # Unfortunately, VNG does not provide an option to pass
+        # `hugetlb` to QEMU.
+        # However, a `--numa` parameter suppresses VNG's automatic
+        # memory configuration and allows to configure memory device
+        # "manually". Use it here as a workaround: create a machine
+        # with a single NUMA node.
+        command.extend(["--numa", "0,memdev=mem"])
+        qemu_opts.extend(["-object", f"memory-backend-memfd,id=mem,size={memory},share=on,hugetlb=on"])
+    command.append("--qemu-opts=" + shlex.join(qemu_opts))
+    if options.ssh:
+        command.extend(["--ssh", str(options.ssh), "--ssh-tcp"])
+    command.extend(["--exec", shlex.join(guest_command)])
+
+    logging.info("VM %d: %s", vm_id, shlex.join(command))
+    return subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
+
+
+async def log_monitor(stream: IO[str], log: IO[str], prefix: str) -> None:
+    while line := await asyncio.to_thread(stream.readline):
+        log.write(line)
+        if line.strip():
+            print(prefix + line.rstrip("\n"), flush=True)
+
+
+async def wait_vm(process: subprocess.Popen[str], deadline: float, log: IO[str]) -> None:
+    def wait_and_kill() -> None:
+        try:
+            timeout = None if deadline == 0 else max(0, deadline - time.monotonic())
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logging.error("VM killed after a timeout, see %s", log.name)
+            kill(process, as_root=False)
+            # timeout(1) status
+            process.returncode = 124
+
+    await asyncio.to_thread(wait_and_kill)
+
+
+_hugetlb_warning_shown = False
+
+
+def maybe_show_hugetlb_warning(log_path: Path) -> None:
+    global _hugetlb_warning_shown
+    if _hugetlb_warning_shown:
+        return
+    with open_artifact(log_path) as log:
+        if any(re.search(r"qemu.*Cannot allocate memory", line) for line in log):
+            logging.error(
+                "QEMU could not allocate memory with hugetlb enabled; try --no-hugetlb (see %s)",
+                log_path)
+            _hugetlb_warning_shown = True
+
+
+def read_vm_report(path: Path, expected: list[str]) -> ReportData:
+    try:
+        report = read_report(path)
+        results = report.results
+        names = [result.name for result in results]
+        completed = {result.name for result in results if result.complete is True}
+        if not isinstance(report.errors, list) or any(not isinstance(e, str) for e in report.errors):
+            raise ValueError("invalid errors list")
+        if any(result.outcome not in ("passed", "failed", "skipped") for result in results):
+            raise ValueError("invalid test outcome")
+        if len(names) != len(set(names)) or set(names) - set(expected):
+            raise ValueError("duplicate or unexpected test names")
+        missing = set(expected) - completed
+        if missing:
+            report.errors.append("unfinished tests: " + ", ".join(sorted(missing)))
+        if report.complete is not True:
+            report.errors.append("runner did not finish its session")
+        return report
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        return ReportData(errors=[f"{path}: {err}"])
+
+
 def collect_tests(options: argparse.Namespace) -> list[str]:
     load_case_modules()
     return [name for name in TESTS if match_test_name(name, options.test_pattern)]
@@ -453,6 +578,143 @@ def run_tests_on_host(options: argparse.Namespace, shared_dir: Path,
     except (OSError, ValueError, KeyError, TypeError) as err:
         report = ReportData(errors=[f"Cannot read runner report: {err}"], complete=True)
         write_report(final_report, report)
+    return report
+
+
+def prepare_ssh_guest(shared_dir: Path, guest_command: list[str], ssh: int) -> list[str]:
+    script = shared_dir / "run-tests.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "set -e\n"
+        f"cd {shlex.quote(str(Path.cwd()))}\n"
+        f"exec {shlex.join(guest_command)}\n"
+    )
+
+    # Copy into guest-local /tmp so the script can be edited during the session.
+    setup = shared_dir / "ssh-setup.sh"
+    setup.write_text(
+        "set -e\n"
+        f"cp {shlex.quote(str(script))} /tmp/run-tests.sh\n"
+        "chmod +x /tmp/run-tests.sh\n"
+        "echo 'VM started, to connect:'\n"
+        f"echo '  vng --ssh-client {ssh} --ssh-tcp'\n"
+        f"echo '  ssh -F ~/.cache/virtme-ng/.ssh/virtme-ng-ssh.conf -p {ssh} virtme-ng'\n"
+        "echo 'To execute the tests, run /tmp/run-tests.sh inside the guest.'\n"
+        "echo 'Press Ctrl-C in the launcher terminal to stop the VM.'\n"
+        "exec sleep infinity\n"
+    )
+    return ["/bin/sh", str(setup)]
+
+
+# File system mapping host -> guest:
+# - / -> /, read-only.
+# - /tmp/wprof-tests-current -> /tmp/wprof-tests-current: read/write:
+#   - vm-N.args: runner arguments, removed after the VMs exit.
+#   - report-vmN.json: per-VM results, with test names and outcomes, removed after merging.
+#   - report.json: combined results and infrastructure errors.
+#   - vm-N.log.gz: VNG and guest console output.
+#   - some_test/trace-0.json.gz
+#   - some_test/wprof-stdout-0.log.gz
+#   - some_test/wprof-stderr-0.log.gz
+#   - some_test/test-stdout.log.gz
+#   - some_test/test-stderr.log.gz
+# - _ -> /tmp, guest /tmp is private (to allow mmap'ing files within it).
+#
+# Test names go in an argument file (vm-N.args):
+#
+#   --run-dir
+#   /tmp/wprof-tests-current
+#   --report-json
+#   /tmp/wprof-tests-current/report-vm0.json
+#   utrace/test_vfs_write_span
+#   utrace/test_vfs_write_retprobe
+#
+# Example VM launch command:
+#
+#   vng --run /boot/vmlinuz-... --user root --name wprof-vm0 \
+#       --cpus 2 --memory 4G --rwdir /tmp/wprof-tests-current \
+#       --disable-microvm --qemu-opts='-machine q35' \
+#       --exec '/usr/bin/python3.11 -B -u \
+#       /work/wprof/test/tests.py --runner @/tmp/wprof-tests-current/vm-0.args'
+def run_tests_in_vm(options: argparse.Namespace, shared_dir: Path,
+                    tests: list[str]) -> ReportData:
+    if options.kernel:
+        kernel = Path(options.kernel)
+    # With no kernel selection arguments, boot the host's installed image.
+    else:
+        kernel = Path(f"/boot/vmlinuz-{os.uname().release}")
+
+    vm_count = min(options.vms, len(tests))
+    batches = [tests[i::vm_count] for i in range(vm_count)]
+    hugetlb = not options.no_hugetlb and hugetlb_available()
+    logging.info("Running %d tests in %d VMs; artifacts: %s",
+                 len(tests), vm_count, shared_dir)
+
+    async def run_vms() -> list[int]:
+        with ExitStack() as cleanup:
+            # One blocking read and wait per VM, plus room for timeout cleanup.
+            # Register the pool first so cleanup stops the VMs before joining threads.
+            pool = cleanup.enter_context(ThreadPoolExecutor(max_workers=2 * vm_count + 1))
+            asyncio.get_running_loop().set_default_executor(pool)
+            vm_processes = []
+            async with asyncio.TaskGroup() as group:
+                for vm_id, batch in enumerate(batches):
+                    # Do not mistake a previous run's report for this VM's results.
+                    (shared_dir / f"report-vm{vm_id}.json").unlink(missing_ok=True)
+                    runner_args = [
+                        "--wprof", str(options.wprof.resolve()),
+                        *(["-v"] * options.verbose),
+                        *(["--keep-artifacts"] if options.keep_artifacts else []),
+                        "--run-dir", str(shared_dir),
+                        "--report-json", str(shared_dir / f"report-vm{vm_id}.json"),
+                        *batch,
+                    ]
+                    args_file = shared_dir / f"vm-{vm_id}.args"
+                    # The runner's @file syntax takes one argument per line, without shell quoting.
+                    args_file.write_text("\n".join(runner_args) + "\n")
+                    guest_command = [
+                        sys.executable, "-B", "-u",
+                        str(Path(__file__).resolve()), "--runner", f"@{args_file}",
+                    ]
+                    if options.ssh:
+                        guest_command = prepare_ssh_guest(shared_dir, guest_command, options.ssh)
+                    log = cleanup.enter_context(gzip.open(
+                        shared_dir / f"vm-{vm_id}.log.gz", "wt", compresslevel=1))
+                    deadline = 0 if options.ssh else time.monotonic() + options.vm_timeout
+                    process = start_vm(options, vm_id, shared_dir, guest_command, kernel=kernel, hugetlb=hugetlb)
+                    vm_processes.append(process)
+                    assert process.stdout is not None
+                    stream = cleanup.enter_context(process.stdout)
+                    # Kill before closing stdout: a cancelled monitor may still have a blocked reader thread.
+                    cleanup.callback(kill, process, as_root=False)
+                    group.create_task(log_monitor(stream, log, f"vm{vm_id}: "))
+                    group.create_task(wait_vm(process, deadline, log))
+            return [process.returncode for process in vm_processes]
+
+    statuses = asyncio.run(run_vms())
+
+    for vm_id in range(vm_count):
+        (shared_dir / f"vm-{vm_id}.args").unlink(missing_ok=True)
+
+    results: list[TestResult] = []
+    errors: list[str] = []
+    for vm_id, (batch, status) in enumerate(zip(batches, statuses)):
+        log_path = shared_dir / f"vm-{vm_id}.log.gz"
+        report_path = shared_dir / f"report-vm{vm_id}.json"
+        if options.ssh and not report_path.exists():
+            # An SSH session may end without running the tests.
+            report = ReportData()
+        else:
+            report = read_vm_report(report_path, batch)
+        if hugetlb and status != 0:
+            maybe_show_hugetlb_warning(log_path)
+        if status != 0 and not report.failed():
+            report.errors.append(f"VM exited unsuccessfully; see {log_path}")
+        results.extend(report.results)
+        errors.extend(f"VM {vm_id}: {error}" for error in report.errors)
+    report = ReportData(results=results, errors=errors, complete=True)
+    for vm_id in range(vm_count):
+        (shared_dir / f"report-vm{vm_id}.json").unlink(missing_ok=True)
     return report
 
 
@@ -482,7 +744,7 @@ def launcher_main(args: list[str]) -> int:
     start = time.monotonic()
     parser = argparse.ArgumentParser(
         prog="tests.py", allow_abbrev=False,
-        description="Run selected tests on the host.",
+        description="Run selected tests in virtme-ng guests or on the host.",
     )
     parser.add_argument("-t", dest="test_pattern", default="*", metavar="GLOB",
                         help="match FILE or FILE/FUNCTION globs, without the file extension (default: all)")
@@ -491,9 +753,28 @@ def launcher_main(args: list[str]) -> int:
     parser.add_argument("--basetemp", type=Path, default=Path("/tmp"),
                         help="parent of wprof-tests-current and wprof-tests-previous (default: /tmp)")
     parser.add_argument("--keep-artifacts", action="store_true", help="keep artifacts for passing tests too")
+    parser.add_argument("--no-vm", action="store_true", help="run tests on the host instead of starting VMs")
+    parser.add_argument("--ssh", nargs="?", type=int, const=2222, metavar="N",
+                        help="prepare one VM for manual testing over SSH (default: 2222); disable VM timeout")
+    parser.add_argument("--vms", type=int, default=1, help="maximum parallel VMs (default: 1)")
+    parser.add_argument("--kernel", metavar="IMAGE|DIR",
+                        help="guest boot image or kernel build directory (default: host's installed image)")
+    parser.add_argument("--vm-cpus", type=int, default=2, help="CPUs per VM (default: 2)")
+    parser.add_argument("--vm-memory", type=float, default=4.0, help="memory per VM in GiB (default: 4)")
+    parser.add_argument("--no-hugetlb", action="store_true", help="disable hugepage backing for guest RAM")
+    parser.add_argument("--vm-timeout", type=float, default=300, help="seconds per VM, including boot (default: 300)")
     parser.add_argument("--report-json", type=Path, help="write results as JSON (default: <output directory>/report.json)")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="show commands and verbose test output")
     options = parser.parse_args(args)
+    if options.ssh is not None:
+        if not 1 <= options.ssh <= 65535:
+            parser.error("--ssh must be a TCP port between 1 and 65535")
+        if options.no_vm:
+            parser.error("--ssh cannot be combined with --no-vm")
+        options.vms = 1
+    if not options.no_vm and (options.vms < 1 or options.vm_cpus < 1 or
+                              options.vm_memory <= 0 or options.vm_timeout <= 0):
+        parser.error("--vms, --vm-cpus, --vm-memory and --vm-timeout must be positive")
     logging.basicConfig(level=logging.INFO if options.verbose > 0 else logging.WARNING, format="%(message)s")
 
     shared_dir = prepare_run_directory(options.basetemp)
@@ -514,7 +795,10 @@ def launcher_main(args: list[str]) -> int:
         for name in selected:
             logging.info("%s", name)
         try:
-            report = run_tests_on_host(options, shared_dir, selected, final_report)
+            if options.no_vm:
+                report = run_tests_on_host(options, shared_dir, selected, final_report)
+            else:
+                report = run_tests_in_vm(options, shared_dir, selected)
         except Exception as err:
             logging.exception("failed to run tests")
             report = ReportData(errors=[str(err)], complete=True)
