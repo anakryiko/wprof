@@ -7,6 +7,7 @@ RUN apt update && apt install -y \
     libelf-dev \
     pkg-config \
     clang \
+    clang-20 \
     llvm \
     git \
     zlib1g-dev \
@@ -26,3 +27,4 @@ WORKDIR /src
 # Set up environment
 ENV CC=clang
 ENV CXX=clang++
+ENV CLANG=clang-20

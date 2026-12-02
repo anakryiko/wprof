@@ -23,13 +23,16 @@ https://repology.org/badge/vertical-allrepos/wprof.svg?exclude_unsupported=1
 
 ### Building wprof
 
+Building BPF programs requires Clang 19 or newer.
+
 First install the dependencies. On DNF-based systems (Fedora / Enterprise Linux):
 
 ```shell
 $ sudo dnf -y install elfutils-devel zlib-devel
 ```
 
-On Debian/Ubuntu:
+On Debian/Ubuntu (default `clang` on Ubuntu 24.04 is 18, so install `clang-20`
+and build with `make CLANG=clang-20`):
 
 ```shell
 $ sudo apt install libelf-dev zlib1g-dev

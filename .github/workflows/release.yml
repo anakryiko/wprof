@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cargo llvm libelf-dev zlib1g-dev libzstd-dev
+          sudo apt-get install -y cargo llvm clang-20 libelf-dev zlib1g-dev libzstd-dev
 
       - name: Checkout wprof code
         uses: actions/checkout@v7
@@ -38,7 +38,7 @@ jobs:
       - name: Build static wprof natively
         working-directory: 'wprof'
         run: |
-          make -j -C src V=1 STATIC=1
+          make -j -C src V=1 CLANG=clang-20 STATIC=1
           strip src/wprof
 
       - name: Test wprof binary
