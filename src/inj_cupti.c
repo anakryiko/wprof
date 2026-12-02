@@ -77,7 +77,8 @@ static long cupti_alloc_buf_cnt = 0;
 
 static long cupti_processing __aligned(64);
 
-static uint8_t discard_buf[256 * 1024];
+#define CUPTI_BUF_SZ (2 * 1024 * 1024)
+#define CUPTI_DRAIN_BUF_SZ (256 * 1024)
 
 static const char *cupti_errstr(CUptiResult res)
 {
@@ -143,33 +144,30 @@ static void print_cupti_version(void)
 
 static void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_num_records)
 {
-	const size_t cupti_buf_sz = 2 * 1024 * 1024;
+	size_t buf_sz = CUPTI_BUF_SZ;
 	uint8_t *buf;
 
 	atomic_add(&cupti_alloc_buf_cnt, 1);
 
-	if (atomic_load(&cupti_phase) >= CUPTI_DRAINING) {
-		*buffer = discard_buf;
-		*size = sizeof(discard_buf);
-		*max_num_records = 0;
-		vlog("Giving DISCARD BUFFER (%p, %zu bytes) to CUPTI, we are DRAINING!..\n",
-		     discard_buf, sizeof(discard_buf));
-		return;
-	}
+	if (atomic_load(&cupti_phase) >= CUPTI_DRAINING)
+		buf_sz = CUPTI_DRAIN_BUF_SZ;
 
-	buf = (uint8_t *)malloc(cupti_buf_sz);
+	buf = (uint8_t *)malloc(buf_sz);
 	if (!buf) {
-		*buffer = discard_buf;
-		*size = sizeof(discard_buf);
+		*buffer = NULL;
+		*size = 0;
 		*max_num_records = 0;
 		elog("FAILED to allocate CUPTI activity buffer!\n");
 		return;
 	}
 
-	vlog("CUPTI activity buffer allocated (%p, %zu bytes)\n", buf, cupti_buf_sz);
+	if (buf_sz <= CUPTI_DRAIN_BUF_SZ)
+		vlog("Giving DRAIN BUFFER (%p, %zu bytes) to CUPTI, we are DRAINING!..\n", buf, buf_sz);
+	else
+		vlog("CUPTI activity buffer allocated (%p, %zu bytes)\n", buf, buf_sz);
 
 	*buffer = buf;
-	*size = cupti_buf_sz;
+	*size = buf_sz;
 	*max_num_records = 0; /* no limit on number of records */
 }
 
@@ -425,13 +423,6 @@ static int handle_cupti_record(CUpti_Activity *rec)
 	return -ENODATA;
 }
 
-static void consume_activity_buf(void *buf)
-{
-	if (buf == discard_buf)
-		return;
-	free(buf);
-}
-
 static void CUPTIAPI buffer_completed(CUcontext ctx, uint32_t stream_id, uint8_t *buf,
 				      size_t buf_sz, size_t data_sz)
 {
@@ -443,11 +434,16 @@ static void CUPTIAPI buffer_completed(CUcontext ctx, uint32_t stream_id, uint8_t
 
 	vlog("CUPTI activity buffer completed (%p, sz %zu, data_sz %zu)\n", buf, buf_sz, data_sz);
 
+	if (buf_sz <= CUPTI_DRAIN_BUF_SZ) {
+		free(buf);
+		return;
+	}
+
 	atomic_store(&cupti_processing, 1);
 
 	enum cupti_phase phase = atomic_load(&cupti_phase);
 	if (phase >= CUPTI_DRAINED || data_sz == 0 || run_ctx->sess_start_ts == 0) {
-		consume_activity_buf(buf);
+		free(buf);
 		atomic_store(&cupti_processing, 0);
 		return;
 	}
@@ -482,7 +478,7 @@ static void CUPTIAPI buffer_completed(CUcontext ctx, uint32_t stream_id, uint8_t
 		elog("!!! CUPTI Activity API dropped %zu records!\n", drop_cnt);
 	}
 
-	consume_activity_buf(buf);
+	free(buf);
 
 	vlog("Processed %zu CUPTI activity records (%ld errors, %zu dropped, %ld ignored).\n",
 	     rec_cnt, err_cnt, drop_cnt, ignore_cnt);
