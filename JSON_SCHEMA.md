@@ -88,6 +88,15 @@ The first line contains session metadata. Example:
 | `metadata`          | object          | *(optional)* Capture environment: `uuid`, `hostname`, `kernel`, `arch` |
 | `extras`            | array of string | *(optional)* Non-default capture options, as command-line fragments    |
 | `cuda_devices`      | array of object | *(optional)* CUDA devices, per traced CUDA process (see below)         |
+| `proc_meta`         | array of object | *(optional)* Selected env vars, per traced process (see below)         |
+
+Each `proc_meta` entry carries `pid` and an `env` object of allowlisted
+environment variables captured from the traced process at injection time:
+distributed-training rank identity (`RANK`, `LOCAL_RANK`, `GROUP_RANK`,
+`WORLD_SIZE`, ...) and MAST/Tupperware job identity (`MAST_HPC_JOB_NAME`,
+`MAST_HPC_TASK_GROUP_NAME`, `TW_TASK_ID`, `TW_JOB_NAME`, ...). Only variables
+that were actually set are present; a process with none is omitted. Values are
+strings, verbatim from the environment.
 
 Each `cuda_devices` entry describes the CUDA devices one traced process could
 see: `pid`, `driver_version` (as `cuDriverGetVersion()`, e.g. `13000`),

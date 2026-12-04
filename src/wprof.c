@@ -169,6 +169,7 @@ const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra
 	case WEXTRA_EMIT_CUDA_KERNEL_ATTRS:	return e->value ? "-e cuda-kernel-attrs" : "-e no-cuda-kernel-attrs";
 	case WEXTRA_EMIT_CUDA_OCCUPANCY:	return e->value ? "-e cuda-occupancy" : "-e no-cuda-occupancy";
 	case WEXTRA_CUDA_DEVICES:		return NULL;
+	case WEXTRA_PROC_META:			return NULL;
 	case WEXTRA_PREPARE_SPEC:		return sfmt("--prepare %s", wevent_str(hdr, e->stroff));
 	case WEXTRA_ACTIVATE_SPEC:		return sfmt("--activate %s", wevent_str(hdr, e->stroff));
 	case WEXTRA_STOP_SPEC:			return sfmt("--stop %s", wevent_str(hdr, e->stroff));
@@ -2467,7 +2468,7 @@ int main(int argc, char **argv)
 					if (e->kind == WEXTRA_METADATA) {
 						has_metadata = true;
 					} else if (e->kind == WEXTRA_STATS || e->kind == WEXTRA_STACK_CAPTURE ||
-						   e->kind == WEXTRA_CUDA_DEVICES) {
+						   e->kind == WEXTRA_CUDA_DEVICES || e->kind == WEXTRA_PROC_META) {
 						/* excluded from extras printing */
 					} else {
 						has_extras = true;
@@ -2498,7 +2499,8 @@ int main(int argc, char **argv)
 					for (u64 i = 0; i < dump_hdr->extra_cnt; i++) {
 						struct wprof_extra_param *e = wevent_extra_param(dump_hdr, i);
 						if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS ||
-						    e->kind == WEXTRA_STACK_CAPTURE || e->kind == WEXTRA_CUDA_DEVICES)
+						    e->kind == WEXTRA_STACK_CAPTURE || e->kind == WEXTRA_CUDA_DEVICES ||
+						    e->kind == WEXTRA_PROC_META)
 							continue;
 						wprintf("    %s\n", extra_param_str(dump_hdr, e));
 					}
@@ -2736,6 +2738,7 @@ int main(int argc, char **argv)
 				/* capture-time only; informational at replay (see cmdline reconstruction) */
 				break;
 			case WEXTRA_CUDA_DEVICES:
+			case WEXTRA_PROC_META:
 				/* captured data, read directly by emit */
 				break;
 			default:

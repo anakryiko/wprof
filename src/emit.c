@@ -599,6 +599,43 @@ static const char *cuda_channel_type_str(u8 channel_type)
 	}
 }
 
+/* pid -> struct proc_meta_info, from WEXTRA_PROC_META */
+static struct hashmap *proc_metas;
+
+struct proc_meta_info {
+	u32 kv_cnt;
+	u32 strs_sz;
+	char strs[];		/* kv_cnt pairs of NUL-terminated key,value */
+};
+
+static void load_proc_meta(struct wprof_data_hdr *hdr)
+{
+	for (u64 i = 0; i < hdr->extra_cnt; i++) {
+		const struct wprof_extra_param *e = wevent_extra_param(hdr, i);
+		const struct wprof_proc_meta *m;
+		struct proc_meta_info *info;
+
+		if (e->kind != WEXTRA_PROC_META)
+			continue;
+
+		m = wevent_blob(hdr, e->bloboff);
+		info = calloc(1, sizeof(*info) + m->strs_sz);
+		info->kv_cnt = m->kv_cnt;
+		info->strs_sz = m->strs_sz;
+		memcpy(info->strs, m->strs, m->strs_sz);
+		hashmap__set(proc_metas, m->pid, info, NULL, NULL);
+	}
+}
+
+static const struct proc_meta_info *proc_meta_find(u32 pid)
+{
+	struct proc_meta_info *info;
+
+	if (hashmap__find(proc_metas, pid, &info))
+		return info;
+	return NULL;
+}
+
 int init_emit(struct worker_state *w)
 {
 	tasks = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
@@ -615,6 +652,10 @@ int init_emit(struct worker_state *w)
 
 	cuda_devs = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
 	if (!cuda_devs)
+		return -ENOMEM;
+
+	proc_metas = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
+	if (!proc_metas)
 		return -ENOMEM;
 
 	emitted_descrs = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
@@ -1341,6 +1382,25 @@ static void emit_process_track_descr(const struct wprof_task *t)
 	wpb_emit_generic_kernel_process_tree(cur_wpb_writer, &proc, 1);
 }
 
+static void emit_proc_meta(u64 track_uuid, int pid)
+{
+	const struct proc_meta_info *info = proc_meta_find(pid);
+
+	if (!info)
+		return;
+
+	emit_instant(track_uuid, env.sess_start_ts, "process metadata", IID_CAT_PROC_META) {
+		const char *k = info->strs;
+
+		for (u32 i = 0; i < info->kv_cnt; i++) {
+			const char *v = k + strlen(k) + 1;
+
+			emit_kv_str(k, v);
+			k = v + strlen(v) + 1;
+		}
+	}
+}
+
 static void emit_thread_track_descr(const struct wprof_task *t, const char *comm)
 {
 	struct wpb_track_descriptor desc = {
@@ -1622,6 +1682,7 @@ static void emit_track_descrs(struct worker_state *w, const struct wprof_task *t
 		if (!track_descr_emitted(TDK_PROCESS, t->pid)) {
 			track_descr_mark_emitted(TDK_PROCESS, t->pid);
 			emit_process_track_descr(t);
+			emit_proc_meta(trackid_process(t), t->pid);
 		}
 	} else if (!kind_track_emitted[tkind]) {
 		emit_kind_track_descr(tkind);
@@ -6124,6 +6185,43 @@ static void emit_cuda_devices_json(struct wprof_data_hdr *hdr)
 		json_arr_end(j);
 }
 
+/* "proc_meta": one entry per traced process that had allowlisted env vars set */
+static void emit_proc_meta_json(struct wprof_data_hdr *hdr)
+{
+	struct json_state *j = &js;
+	bool started = false;
+
+	for (u64 i = 0; i < hdr->extra_cnt; i++) {
+		const struct wprof_extra_param *e = wevent_extra_param(hdr, i);
+		const struct wprof_proc_meta *m;
+		const char *k;
+
+		if (e->kind != WEXTRA_PROC_META)
+			continue;
+		if (!started) {
+			json_subarr_start(j, "proc_meta");
+			started = true;
+		}
+
+		m = wevent_blob(hdr, e->bloboff);
+		json_arr_elem(j);
+		json_obj_start(j);
+		json_kv_int(j, "pid", m->pid);
+		json_subobj_start(j, "env");
+		k = m->strs;
+		for (u32 c = 0; c < m->kv_cnt; c++) {
+			const char *v = k + strlen(k) + 1;
+
+			json_kv_str(j, k, v);
+			k = v + strlen(v) + 1;
+		}
+		json_obj_end(j);
+		json_obj_end(j);
+	}
+	if (started)
+		json_arr_end(j);
+}
+
 static void emit_header_json(struct worker_state *w)
 {
 	struct json_state *j = &js;
@@ -6176,7 +6274,8 @@ static void emit_header_json(struct worker_state *w)
 			if (wevent_extra_param(hdr, i)->kind == WEXTRA_METADATA)
 				metadata_cnt++;
 			else if (wevent_extra_param(hdr, i)->kind != WEXTRA_STATS &&
-				 wevent_extra_param(hdr, i)->kind != WEXTRA_CUDA_DEVICES)
+				 wevent_extra_param(hdr, i)->kind != WEXTRA_CUDA_DEVICES &&
+				 wevent_extra_param(hdr, i)->kind != WEXTRA_PROC_META)
 				extras_cnt++;
 		}
 		if (metadata_cnt) {
@@ -6196,7 +6295,7 @@ static void emit_header_json(struct worker_state *w)
 			for (u64 i = 0; i < hdr->extra_cnt; i++) {
 				struct wprof_extra_param *e = wevent_extra_param(hdr, i);
 				if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS ||
-				    e->kind == WEXTRA_CUDA_DEVICES)
+				    e->kind == WEXTRA_CUDA_DEVICES || e->kind == WEXTRA_PROC_META)
 					continue;
 				json_arr_str(j, extra_param_str(hdr, e));
 			}
@@ -6205,6 +6304,7 @@ static void emit_header_json(struct worker_state *w)
 	}
 
 	emit_cuda_devices_json(hdr);
+	emit_proc_meta_json(hdr);
 
 	json_obj_end(j);
 }
@@ -6258,6 +6358,7 @@ int emit_trace(struct worker_state *w)
 	wprintf("Generating trace...\n");
 
 	load_cuda_devices(w->dump_hdr);
+	load_proc_meta(w->dump_hdr);
 
 	js = (struct json_state)JSON_STATE_INIT(env.json_path ? w->trace : NULL);
 

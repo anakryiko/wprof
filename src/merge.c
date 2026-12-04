@@ -1453,6 +1453,28 @@ skip_pytorch:
 	}
 	free(wcudas);
 
+	/* Per-process metadata (selected env vars), snapshotted at injection time */
+	int *proc_meta_blobs = calloc(env.injectee_cnt, sizeof(*proc_meta_blobs));
+	int proc_meta_blob_cnt = 0;
+	for (int i = 0; i < env.injectee_cnt; i++) {
+		struct injectee *inj = &env.injectees[i];
+		size_t sz;
+		struct wprof_proc_meta *m;
+
+		if (inj->meta_kv_cnt == 0)
+			continue;
+
+		sz = sizeof(struct wprof_proc_meta) + inj->meta_strs_sz;
+		m = calloc(1, sz);
+		m->sz = sz;
+		m->pid = inj->pid;
+		m->kv_cnt = inj->meta_kv_cnt;
+		m->strs_sz = inj->meta_strs_sz;
+		memcpy(m->strs, inj->meta_strs, inj->meta_strs_sz);
+		proc_meta_blobs[proc_meta_blob_cnt++] = persist_bloboff(&ps, m, sz, 8);
+		free(m);
+	}
+
 	/* Cleanup pytrace and torch dumps */
 	for (int i = 0; i < wpytrace_cnt; i++) {
 		struct wpytrace_state *wpy = &wpytraces[i];
@@ -1551,6 +1573,9 @@ skip_pytorch:
 	for (int i = 0; i < cuda_dev_blob_cnt; i++)
 		add_extra(&extras, &extra_cnt, WEXTRA_CUDA_DEVICES, cuda_dev_blobs[i]);
 	free(cuda_dev_blobs);
+	for (int i = 0; i < proc_meta_blob_cnt; i++)
+		add_extra(&extras, &extra_cnt, WEXTRA_PROC_META, proc_meta_blobs[i]);
+	free(proc_meta_blobs);
 
 	/* Prepare stats: allocate, collect everything except rusage, intern prog names */
 	struct wprof_stats *stats = prepare_stats(&ps, workers);

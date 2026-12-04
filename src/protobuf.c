@@ -248,6 +248,7 @@ static const char *pb_static_strs[] = {
 	[IID_CAT_CUDA_SYNC] = "CUDA_SYNC",
 	[IID_CAT_CUDA_OVERHEAD] = "CUDA_OVERHEAD",
 	[IID_CAT_CUDA_DEVICE] = "CUDA_DEVICE",
+	[IID_CAT_PROC_META] = "PROC_META",
 	[IID_CAT_SCX_DSQ] = "SCX_DSQ",
 	[IID_CAT_PYTRACE] = "PYTRACE",
 	[IID_CAT_PYTORCH] = "PYTORCH",
@@ -805,7 +806,8 @@ static void emit_metadata(struct wpb_writer *writer, struct wprof_data_hdr *hdr)
 		struct wprof_extra_param *e = wevent_extra_param(hdr, i);
 
 		if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS ||
-		    e->kind == WEXTRA_STACK_CAPTURE || e->kind == WEXTRA_CUDA_DEVICES)
+		    e->kind == WEXTRA_STACK_CAPTURE || e->kind == WEXTRA_CUDA_DEVICES ||
+		    e->kind == WEXTRA_PROC_META)
 			continue;
 		attrs[attr_cnt] = (struct wpb_attr) {
 			.key = wpb_cstr(sfmt("extras[%02zu]", attr_cnt - extras_start + 1)),

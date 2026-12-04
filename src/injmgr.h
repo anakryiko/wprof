@@ -108,6 +108,11 @@ struct injectee {
 	struct inj_fr_stream cuda_fr;
 	struct inj_fr_stream pytrace_fr;
 	struct inj_fr_stream pytorch_fr;
+
+	/* selected env vars snapshotted at attach, persisted as WEXTRA_PROC_META */
+	char *meta_strs;		/* meta_kv_cnt pairs of NUL-terminated key,value */
+	u32 meta_strs_sz;
+	u32 meta_kv_cnt;
 };
 
 const char *inj_proc_str(int pid, int ns_pid, const char *name);

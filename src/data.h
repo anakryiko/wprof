@@ -113,6 +113,7 @@ enum wprof_extra_param_kind {
 	WEXTRA_CUDA_DEVICES		= 36,	/* bloboff: struct wprof_cuda_devices; not a CLI option */
 	WEXTRA_EMIT_CUDA_KERNEL_ATTRS	= 37,
 	WEXTRA_EMIT_CUDA_OCCUPANCY	= 38,
+	WEXTRA_PROC_META		= 39,	/* bloboff: struct wprof_proc_meta; not a CLI option */
 };
 
 /* CUDA devices visible to one traced process, persisted via WEXTRA_CUDA_DEVICES */
@@ -130,6 +131,19 @@ static inline const struct wcuda_device *wprof_cuda_dev(const struct wprof_cuda_
 {
 	return (const void *)d->devs + idx * d->dev_sz;
 }
+
+/*
+ * Selected environment of one traced process (distributed-training rank and
+ * MAST/Tupperware job identity), persisted via WEXTRA_PROC_META. strs holds
+ * kv_cnt pairs of NUL-terminated key,value, packed back to back.
+ */
+struct wprof_proc_meta {
+	u32 sz;			/* total blob size */
+	u32 pid;		/* host PID */
+	u32 kv_cnt;		/* number of key/value pairs */
+	u32 strs_sz;		/* size of the packed strings that follow */
+	char strs[];
+} __attribute__((aligned(8)));
 
 struct wprof_extra_param {
 	enum wprof_extra_param_kind kind;

@@ -138,6 +138,106 @@ static void injmgr_enumerate_candidates(void)
 		injmgr_add_candidate(env.pytorch_pids[i], INJ_FEAT_PYTORCH, false);
 }
 
+/*
+ * Environment variables snapshotted per injectee and persisted as
+ * WEXTRA_PROC_META. A strict allowlist: distributed-training rank identity and
+ * MAST/Tupperware job identity, so cross-rank joins and fleet attribution don't
+ * have to be derived in post-processing. No secrets are captured.
+ */
+static const char * const proc_meta_env_allow[] = {
+	"RANK", "LOCAL_RANK", "GROUP_RANK", "ROLE_RANK",
+	"WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_WORLD_SIZE",
+	"MAST_HPC_JOB_NAME", "MAST_HPC_JOB_VERSION", "MAST_HPC_TASK_GROUP_NAME",
+	"MAST_HPC_TASK_GROUP_SIZE", "MAST_HPC_ATTEMPT_INDEX",
+	"TW_TASK_ID", "TW_JOB_NAME", "TW_JOB_CLUSTER", "TW_JOB_USER",
+	"TW_TASK_NAME", "TW_HANDLE",
+};
+
+static bool proc_meta_key_allowed(const char *key, size_t key_len)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(proc_meta_env_allow); i++) {
+		if (strlen(proc_meta_env_allow[i]) == key_len &&
+		    memcmp(proc_meta_env_allow[i], key, key_len) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Read /proc/<pid>/environ (NUL-separated KEY=VALUE) and keep the allowlisted
+ * entries as packed "KEY\0VALUE\0" pairs in the injectee. Best-effort. */
+static void injmgr_capture_proc_meta(struct injectee *inj)
+{
+	char path[32];
+	char *env_buf = NULL, *meta = NULL;
+	size_t env_sz = 0, env_cap = 0, meta_sz = 0;
+	u32 kv_cnt = 0;
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/%d/environ", inj->pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+
+	for (;;) {
+		if (env_sz == env_cap) {
+			if (env_cap >= (1u << 20))	/* 1 MiB cap */
+				break;
+			env_cap = env_cap ? env_cap * 2 : 65536;
+			env_buf = realloc(env_buf, env_cap);
+		}
+		ssize_t n = read(fd, env_buf + env_sz, env_cap - env_sz);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+		env_sz += n;
+	}
+	close(fd);
+
+	for (size_t off = 0; off < env_sz; ) {
+		const char *entry = env_buf + off;
+		size_t rem = env_sz - off, len = strnlen(entry, rem);
+		const char *eq, *val;
+		size_t key_len, val_len, add;
+
+		if (len == rem)		/* truncated trailing entry, no NUL */
+			break;
+		off += len + 1;
+
+		eq = memchr(entry, '=', len);
+		if (!eq)
+			continue;
+		key_len = eq - entry;
+		if (!proc_meta_key_allowed(entry, key_len))
+			continue;
+
+		val = eq + 1;
+		val_len = len - key_len - 1;
+		add = key_len + 1 + val_len + 1;
+		meta = realloc(meta, meta_sz + add);
+		memcpy(meta + meta_sz, entry, key_len);
+		meta[meta_sz + key_len] = '\0';
+		memcpy(meta + meta_sz + key_len + 1, val, val_len);
+		meta[meta_sz + key_len + 1 + val_len] = '\0';
+		meta_sz += add;
+		kv_cnt++;
+	}
+	free(env_buf);
+
+	if (kv_cnt == 0) {
+		free(meta);
+		return;
+	}
+
+	inj->meta_strs = meta;
+	inj->meta_strs_sz = meta_sz;
+	inj->meta_kv_cnt = kv_cnt;
+	vprintf("Captured %u metadata env var(s) for PID %d\n", kv_cnt, inj->pid);
+}
+
 static struct injectee *injmgr_add_injectee(struct tracee_state *tracee)
 {
 	const struct tracee_info *info = tracee_info(tracee);
@@ -161,6 +261,8 @@ static struct injectee *injmgr_add_injectee(struct tracee_state *tracee)
 	inj->pytrace_respool_fd = -1;
 	inj->pytorch_events_fd = -1;
 	inj->pytorch_respool_fd = -1;
+
+	injmgr_capture_proc_meta(inj);
 
 	env.injectee_cnt++;
 	return inj;
