@@ -6,7 +6,10 @@ import re
 import subprocess
 import time
 
-from tests import Artifacts, Sh, assert_equal, assert_no_events, test
+from tests import Artifacts, Sh, assert_equal, assert_events, assert_no_events, privileged, test
+
+
+WORKLOADS = Path(__file__).resolve().parents[1] / "workloads/.output"
 
 
 def read_dev_zero():
@@ -504,3 +507,286 @@ def kprobe_inline_only(sh: Sh) -> None:
     check_unresolved_probe(sh, "k:pipe_buf_release@fs/pipe.c")
     check_unresolved_probe(sh, "kret:pipe_buf_release")
     check_unresolved_probe(sh, "kspan:pipe_buf_release")
+
+
+# Test cases for arguments capture in the probes.
+
+# Below are test cases covering various utrace_probe_cfg->arg_ops configurations.
+# The goal is to keep main branches in wprof.bpf.c:utrace_handle_probe() covered.
+
+
+def read_loop(count: int = 17) -> None:
+    with open("/dev/zero", "rb", buffering=0) as zero:
+        os.dup2(zero.fileno(), 42)
+        while True:
+            data = os.read(42, count)
+            assert len(data) == count
+            time.sleep(0.01)
+
+
+# - Capture tracepoint arguments, exercises READ_CTX operation.
+@test
+def tracepoint_fields(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    # Kernel side call chain:
+    #   read(2) -> trace_sys_enter -> perf_syscall_enter -> syscalls:sys_enter_read
+    #
+    # Probe arguments translated as:
+    #   arg:fd     [READ_CTX, READ_VAL(fd_offset)]
+    #   arg:count  [READ_CTX, READ_VAL(count_offset)]
+    _, artifacts = sh.wprof_capture_json(
+        "-d 1s -p $pid -U 'tp:syscalls:sys_enter_read (arg:fd, arg:count) | name:ctx_read |'", pid=reader.pid)
+    assert_events(artifacts.json.select(name="ctx_read"), {"t": "utrace_instant", "args": {"fd": 42, "count": 17}})
+
+
+# - Capture USDT arguments to exercise READ_ARG with the UTRACE_PF_USDT flag set.
+# - Attach a kprobe and a USDT probe together
+#   to check that each cookie selects its own argument layout.
+@test
+def usdt_and_kprobe_cookies(sh: Sh) -> None:
+    binary = WORKLOADS / "usdt_args"
+    worker = sh.run_binary(binary)
+    # Userspace call chain:
+    #   execve(2) -> usdt_args main loop -> USDT(test, ints, ...)
+    #
+    # Kernel side call chain:
+    #   clock_nanosleep(2) -> __x64_sys_clock_nanosleep (from usleep between USDT hits)
+    #
+    # Probe arguments translated as:
+    #   k:__x64_sys_clock_nanosleep  arg:0.si  [READ_ARG(0), READ_VAL(offsetof(struct pt_regs, si))]
+    #   usdt:test:ints               arg:0     [READ_ARG(0)]
+    #   usdt:test:ints               arg:1     [READ_ARG(1)]
+    #
+    # Attach the kprobe first so the USDT wprof cookie (1) differs from its libbpf spec ID (0).
+    _, artifacts = sh.wprof_capture_json(
+        """-d 1s -p $pid
+           -U 'k:__x64_sys_clock_nanosleep (arg:0.si/name(flags)) | name:sleep_entry |'
+           -U 'usdt:test:ints (path:$binary, arg:0, arg:1)'""", pid=worker.pid, binary=binary)
+    assert_events(artifacts.json.select(name="sleep_entry"), {"t": "utrace_instant", "args": {"flags": 0}})
+    assert_events(artifacts.json.select(name="ints"), {"t": "utrace_instant", "args": {"arg0": 3, "arg1": -3}})
+
+
+# - Capture two raw tracepoint arguments to exercise READ_ARG with the UTRACE_PF_RAW_TP flag set.
+@test
+def raw_tracepoint_slots(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    # Kernel side call chain:
+    #   read(2) -> __x64_sys_read returns 17 -> trace_sys_exit(regs, 17)
+    #
+    # Probe arguments translated as:
+    #   arg:0.di  [READ_ARG(0), READ_VAL(offsetof(struct pt_regs, di))]
+    #   arg:1     [READ_ARG(1)]
+    #
+    # UTRACE_PF_RAW_TP makes READ_ARG index the raw tracepoint's u64 slots.
+    _, artifacts = sh.wprof_capture_json(
+        "-d 1s -p $pid -U 'raw_tp:sys_exit (arg:0.di/name(fd), arg:1/name(result))'", pid=reader.pid)
+    # The worker's sleeps also produce syscall exits.
+    exits = artifacts.json.select(lambda e: e.task.pid == reader.pid, t="utrace_instant", name="sys_exit")
+    assert any(vars(e.args) == {"fd": 42, "result": 17} for e in exits), "missing read(42) returning 17"
+
+
+# - Capture fentry arguments and the fexit return value
+#   to exercise READ_ARG with the UTRACE_PF_FENTRY flag set.
+@test
+def bpf_span_args_and_return(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    command = privileged([str(WORKLOADS / "sys_read_freplace_target")])
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as loader:
+        prog_id = loader.stdout.readline().strip()
+        assert prog_id.isdecimal(), f"BPF workload did not report a program ID: {prog_id!r}"
+        # Kernel side call chain:
+        #   read(2) -> syscalls:sys_enter_read -> on_read -> global_read(fd, count)
+        #
+        # Probe arguments translated as:
+        #   fentry  arg:fd     [READ_ARG(0)]
+        #   fentry  arg:count  [READ_ARG(1)]
+        #   fexit   arg:ret    [READ_ARG(RET)]
+        _, artifacts = sh.wprof_capture_json(
+            "-d 1s -p $pid -U 'bpfspan:$prog_id:global_read (arg:fd, arg:count, arg:ret)'",
+            pid=reader.pid, prog_id=prog_id)
+    assert_equal(loader.returncode, 0)
+    assert_events(artifacts.json.select(name="global_read"), [
+        {"t": "utrace_entry", "args": {"fd": 42, "count": 17}},
+        {"t": "utrace_exit", "args": {"ret": 59}},
+    ])
+
+
+# - Capture a syscall argument and return value with k, kret, and kspan
+#   to exercise the pt_regs path in READ_ARG.
+@test
+def kprobe_args_and_return(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    # Kernel side call chain:
+    #   read(2) -> do_syscall_64 -> __x64_sys_read entry, then return with 17
+    #
+    # Probe arguments translated as:
+    #   k, kspan entry    arg:0.di  [READ_ARG(0), READ_VAL(offsetof(struct pt_regs, di))]
+    #   kret, kspan exit  arg:ret   [READ_ARG(RET)]
+    _, artifacts = sh.wprof_capture_json(
+        """-d 1s -p $pid
+           -U 'kspan:__x64_sys_read (arg:0.di/name(fd), arg:ret) | name:read_span |'
+           -U 'k:__x64_sys_read (arg:0.di/name(fd)) | name:read_entry |'
+           -U 'kret:__x64_sys_read (arg:ret) | name:read_return |'""", pid=reader.pid)
+    assert_events(artifacts.json.select(name="read_span"), [
+        {"t": "utrace_entry", "args": {"fd": 42}},
+        {"t": "utrace_exit", "args": {"ret": 17}},
+    ])
+    assert_events(artifacts.json.select(name="read_entry"), {"t": "utrace_instant", "args": {"fd": 42}})
+    assert_events(artifacts.json.select(name="read_return"), {"t": "utrace_instant", "args": {"ret": 17}})
+
+
+# - Capture a __data_loc tracepoint parameter
+#   to exercise READ_STR with the UTRACE_READ_F_TP_DATA_LOC flag set.
+@test
+def tracepoint_data_loc_string(sh: Sh) -> None:
+    # Kernel side call chain:
+    #   execve(2) -> bprm_execve -> exec_binprm -> trace_sched_process_exec
+    #
+    # Probe arguments translated as:
+    #   arg:filename  [READ_CTX, READ_STR(filename_offset, TP_DATA_LOC)]
+    proc, artifacts = sh.wprof("-d 1s -D $data -J $json -U 'tp:sched:sched_process_exec (arg:filename)'")
+    pids = set()
+    deadline = time.monotonic() + 60
+    while proc.poll() is None:
+        assert time.monotonic() < deadline, "wprof timed out"
+        with subprocess.Popen(["/bin/true"]) as child:
+            pids.add(child.pid)
+        time.sleep(0.1)
+    assert proc.returncode == 0, artifacts.stderr
+    events = artifacts.json.select(lambda e: e.task.pid in pids, t="utrace_instant", name="sched_process_exec")
+    assert events, "no exec of /bin/true"
+    for event in events:
+        assert_equal(vars(event.args), {"filename": "/bin/true"})
+
+
+# - Capture an embedded char array to exercise READ_STR with the UTRACE_READ_F_KERNEL flag set.
+# - Filter by PID to verify that only events from the selected task are captured.
+@test
+def kernel_string_field_and_pid_filter(sh: Sh) -> None:
+    def fork_loop():
+        Path("/proc/self/comm").write_bytes(b"wprof-fork")
+        while True:
+            child = os.fork()
+            if child == 0:
+                grandchild = os.fork()
+                if grandchild == 0:
+                    os._exit(0)
+                _, status = os.waitpid(grandchild, 0)
+                os._exit(int(status != 0))
+            _, status = os.waitpid(child, 0)
+            assert status == 0
+            time.sleep(0.1)
+
+    worker = sh.fork(fork_loop)
+    recording = sh.tempfile()
+    # Kernel side call chain:
+    #   clone(2) -> kernel_clone -> wake_up_new_task(child), running in the parent
+    #
+    # Probe arguments translated as:
+    #   arg:0.comm  [READ_ARG(0), READ_STR(offsetof(struct task_struct, comm), KERNEL)]
+    proc, capture = sh.wprof("-d 1s -p $pid -D $recording -U 'k:wake_up_new_task (arg:0.comm/name(comm))'",
+                             pid=worker.pid, recording=recording.name)
+    assert proc.wait(timeout=60) == 0, capture.stderr
+    # Override the saved PID filter so replay can reveal events leaked during capture.
+    proc, replay = sh.wprof("-R -D $recording -n '*' -J $json", recording=recording.name)
+    assert proc.wait(timeout=60) == 0, replay.stderr
+    events = replay.json.select(t="utrace_instant", name="wake_up_new_task")
+    assert len(events) >= 2, "need two worker forks with an excluded child's fork between them"
+    assert_equal({e.task.pid for e in events}, {worker.pid})
+    for event in events:
+        assert_equal(vars(event.args), {"comm": "wprof-fork"})
+
+
+# - Capture a string through a userspace pointer to exercise READ_STR
+#   with the UTRACE_PF_KERNEL flag set and the UTRACE_READ_F_KERNEL flag clear.
+@test
+def kprobe_user_string(sh: Sh) -> None:
+    def write_loop():
+        fd = os.memfd_create("wprof")
+        while True:
+            written = os.pwrite(fd, b"wprof\0", 0)
+            assert written == 6
+            time.sleep(0.1)
+
+    writer = sh.fork(write_loop)
+    # Kernel side call chain:
+    #   pwrite64(2) -> ksys_pwrite64 -> vfs_write
+    #
+    # Probe arguments translated as:
+    #   arg:buf  [READ_ARG(1), READ_STR(0)]
+    #
+    # The buffer is a user space address and has bit 63 clear,
+    # selecting bpf_probe_read_user_str.
+    _, artifacts = sh.wprof_capture_json("-d 1s -p $pid -U 'k:vfs_write (arg:buf)'", pid=writer.pid)
+    assert_events(artifacts.json.select(name="vfs_write"), {"t": "utrace_instant", "args": {"buf": "wprof"}})
+
+
+# - Capture a string through a kernel pointer to exercise READ_STR
+#   with the UTRACE_PF_KERNEL flag set and the UTRACE_READ_F_KERNEL flag clear.
+@test
+def kprobe_kernel_string(sh: Sh) -> None:
+    directory = sh.tempdir()
+    marker = "wprof-open-marker"
+    (directory / marker).touch()
+
+    def open_loop():
+        os.chdir(directory)
+        while True:
+            os.close(os.open(marker, os.O_RDONLY))
+            time.sleep(0.1)
+
+    worker = sh.fork(open_loop)
+    # Kernel side call chain:
+    #   openat(2) -> do_sys_openat2 -> path_openat -> link_path_walk(name, nd)
+    #
+    # Probe arguments translated as:
+    #   arg:name  [READ_ARG(0), READ_STR(0)]
+    #
+    # The path is a kernel space address and has bit 63 set,
+    # selecting bpf_probe_read_kernel_str.
+    _, artifacts = sh.wprof_capture_json(
+        "-d 1s -p $pid -U 'k:link_path_walk (arg:name/name(path))'", pid=worker.pid)
+    assert_events(artifacts.json.select(name="link_path_walk"), {"t": "utrace_instant", "args": {"path": marker}})
+
+
+# - Capture a string through a userspace pointer at a uprobe to exercise READ_STR
+#   with both the UTRACE_PF_KERNEL and UTRACE_READ_F_KERNEL flags clear.
+@test
+def uprobe_user_string(sh: Sh) -> None:
+    def puts_loop():
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), 1)
+        puts = ctypes.CDLL(None).puts
+        puts.argtypes = [ctypes.c_char_p]
+        while True:
+            puts(b"wprof")
+            time.sleep(0.1)
+
+    worker = sh.fork(puts_loop)
+    # Userspace call chain:
+    #   clone(2) -> Python worker -> libc puts("wprof"), before write(2)
+    #
+    # Probe arguments translated as:
+    #   arg:0:str  [READ_ARG(0), READ_STR(0)]
+    _, artifacts = sh.wprof_capture_json(
+        "-d 1s -p $pid -U 'u:puts (pid:$pid, arg:0:str/name(text))'", pid=worker.pid)
+    assert_events(artifacts.json.select(name="puts"), {"t": "utrace_instant", "args": {"text": "wprof"}})
+
+
+# - Capture a return value at a narrower width to exercise sign and zero extension in READ_ARG
+#   with the UTRACE_READ_F_SIGNED flag set and clear.
+@test
+def signed_and_unsigned_return(sh: Sh) -> None:
+    reader = sh.fork(read_loop, 384)
+    # Kernel side call chain:
+    #   read(2) -> __x64_sys_read returns 384 (0x0180)
+    #
+    # Probe arguments translated as:
+    #   arg:ret::cast<s8>:u64  [READ_ARG(RET, size=1, SIGNED)]
+    #   arg:ret::cast<u8>:u64  [READ_ARG(RET, size=1)]
+    _, artifacts = sh.wprof_capture_json(
+        """-d 1s -p $pid
+           -U 'kret:__x64_sys_read (arg:ret::cast<s8>:u64/name(sx)) | name:sign |'
+           -U 'kret:__x64_sys_read (arg:ret::cast<u8>:u64/name(zx)) | name:zero |'""", pid=reader.pid)
+    assert_events(artifacts.json.select(name="sign"), {"t": "utrace_instant", "args": {"sx": 0xffffffffffffff80}})
+    assert_events(artifacts.json.select(name="zero"), {"t": "utrace_instant", "args": {"zx": 0x80}})

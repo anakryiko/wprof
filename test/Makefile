@@ -12,11 +12,12 @@ ifeq ($(strip $(CACHE_DIR)),)
 $(error CACHE_DIR must name a directory)
 endif
 
-.PHONY: all wprof kernels list-kernel-tags $(KERNEL_TARGETS) $(KERNEL_KEY_TARGETS)
-all: wprof kernels
+.PHONY: all binaries kernels list-kernel-tags $(KERNEL_TARGETS) $(KERNEL_KEY_TARGETS)
+all: binaries kernels
 
-wprof:
+binaries:
 	$(MAKE) -C ../src -j wprof
+	$(MAKE) -C workloads
 
 kernels: $(KERNEL_TARGETS)
 
@@ -46,7 +47,9 @@ clean-sources:
 	rm -rf -- $(foreach tag,$(KERNEL_TAGS),"$(CACHE_DIR)/linux-$(tag)")
 
 clean: clean-kernels
+	$(MAKE) -C workloads clean
 	$(MAKE) -C ../src clean
 
 clean-all: clean-kernels clean-sources
+	$(MAKE) -C workloads clean
 	$(MAKE) -C ../src clean-all
