@@ -6,6 +6,9 @@ Test harness consists of the following components:
 - [`test/tests.py`](tests.py) - the launcher script.
 - [`test/cases/*.py`](cases/) - Python modules containing the test
   case definitions.
+- [`workloads/`](workloads/) - user space binaries and BPF programs that
+  provide probe targets for the tests.
+  `make -C test binaries` builds them in `workloads/.output/`.
 - [`Makefile`](Makefile) - build instructions for "kernel bundles",
   a set of predefined Linux kernel revisions used for testing.
 - [`kernel/`](kernel) - configuration fragments for kernel
@@ -34,8 +37,8 @@ These functions are supposed to:
 ### Run the CI suite locally
 
 On an x86-64 Linux host with rootless Podman and access to `/dev/kvm`,
-build the CI environment image, compile wprof and the kernel bundles,
-then run the eligible tests in two VMs per kernel.
+build the CI environment image, compile wprof, the test workloads, and
+the kernel bundles, then run the eligible tests in two VMs per kernel.
 
 ```sh
 ./test/ci/build-container.sh
@@ -88,7 +91,7 @@ def test_background_write(sh: Sh) -> None:
 Run the test case using the following command:
 
 ```sh
-make -C test wprof
+make -C test binaries
 python3 -B test/tests.py -t example/test_background_write
 ```
 
@@ -265,7 +268,7 @@ The following targets are available:
 ```sh
 make -C test kernel-v6.16       # build the bundle for tag v6.16
 make -C test kernels            # build all bundles
-make -C test wprof              # build wprof
+make -C test binaries           # build wprof and the test workloads
 
 make -C test clean-kernel-v6.16 # remove the bundle for tag v6.16
 make -C test clean-kernels      # remove all configured bundles

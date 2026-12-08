@@ -179,8 +179,8 @@ jobs:
           path: src/*/target
           key: ${{ steps.rust-keys.outputs.deps }}
 
-      - name: Build wprof
-        run: ./test/ci/with-ci-env.sh make -C test wprof
+      - name: Build wprof and test workloads
+        run: ./test/ci/with-ci-env.sh make -C test binaries
 
       - name: Run tests
         run: ./test/ci/with-ci-env.sh python3 -B test/tests.py --kernel-bundle "$KERNEL_TAG" --no-hugetlb --vms 2
