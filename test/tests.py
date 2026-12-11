@@ -90,10 +90,26 @@ def compress_artifacts(directory: Path) -> None:
             path.unlink()
 
 
+def trace_json_object(pairs: list[tuple[str, Any]]) -> SimpleNamespace:
+    """Collect repeated field values in a list, e.g. {"n":42,"n":17} gives n=[42,17]."""
+    result = SimpleNamespace()
+    fields = result.__dict__
+    converted = set()
+    for name, value in pairs:
+        if name not in fields:
+            fields[name] = value
+        elif name in converted:
+            fields[name].append(value)
+        else:
+            fields[name] = [fields[name], value]
+            converted.add(name)
+    return result
+
+
 class JsonTrace:
     def __init__(self, path: Path) -> None:
         self.path = path
-        decoder = json.JSONDecoder(object_hook=lambda fields: SimpleNamespace(**fields))
+        decoder = json.JSONDecoder(object_pairs_hook=trace_json_object)
         with open_artifact(path) as stream:
             self.header: SimpleNamespace = decoder.decode(next(stream))
             self.stacks: dict[int, SimpleNamespace] = {}
@@ -171,6 +187,30 @@ def skip_self_frame_on_assert(fn):
 
 
 @skip_self_frame_on_assert
+def assert_events(events: Sequence[SimpleNamespace], expected: dict | list[dict]) -> None:
+    """Every selected event must match a template, and every template must occur."""
+
+    def as_namespace(value):
+        if isinstance(value, dict):
+            return SimpleNamespace(**{key: as_namespace(item) for key, item in value.items()})
+        if isinstance(value, list):
+            return [as_namespace(item) for item in value]
+        return value
+
+    shapes = [expected] if isinstance(expected, dict) else expected
+    templates = [vars(as_namespace(shape)).items() for shape in shapes]
+    seen = set()
+    for event in events:
+        # Match the specified top-level fields. Nested values such as args must match in full.
+        fields = vars(event).items()
+        matches = [i for i, template in enumerate(templates) if template <= fields]
+        assert matches, f"unexpected event: {event!r}, expected one of {shapes!r}"
+        seen.update(matches)
+    missing = [shape for i, shape in enumerate(shapes) if i not in seen]
+    assert not missing, f"missing events: {missing!r}"
+
+
+@skip_self_frame_on_assert
 def assert_no_events(events: Mapping[K, list[SimpleNamespace]], key: K) -> None:
     found = events.get(key, [])
     if found:
@@ -222,6 +262,9 @@ class Sh(ExitStack):
         process = subprocess.Popen(command, shell=True, start_new_session=True, **kwargs)
         self.callback(kill, process)
         return process
+
+    def run_binary(self, binary: str | Path) -> subprocess.Popen[bytes]:
+        return self.shell("exec " + shlex.quote(str(binary)))
 
     def wprof(self, parameters: str, *, no_dwarf: bool = False,
               **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
