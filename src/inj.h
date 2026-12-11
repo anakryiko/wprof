@@ -35,6 +35,7 @@
 extern struct inj_setup_ctx *setup_ctx;
 extern struct inj_run_ctx *run_ctx;
 extern struct strset *cuda_respool_strs;
+extern bool inj_exiting;
 
 __printf(2, 3)
 void log_printf(int verbosity, const char *fmt, ...);

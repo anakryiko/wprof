@@ -268,6 +268,7 @@ static void reset_eventfd(int fd)
 }
 
 static bool session_ended;
+bool inj_exiting;
 
 /* ==================== Chunked data-stream writer ==================== */
 
@@ -729,6 +730,8 @@ static int setup_session_timer(int *timer_fd_out, long timeout_ms, enum epoll_ki
 	return 0;
 }
 
+static void inj_atexit(void);
+
 static int handle_msg(struct inj_msg *msg, int *fds, int fd_cnt)
 {
 	int err = 0;
@@ -820,6 +823,8 @@ static int handle_msg(struct inj_msg *msg, int *fds, int fd_cnt)
 		}
 
 		run_ctx->cuda_feat_state = FEAT_READY;
+		if (atexit(inj_atexit) != 0)
+			elog("Failed to register atexit handler; process exit during the session may crash in CUPTI\n");
 		vlog("CUDA feature ready.\n");
 		break;
 	}
@@ -1214,7 +1219,7 @@ static void stop_worker_thread(void)
 	int ret;
 
 	if ((use_pthread && worker_pthread == 0) || (!use_pthread && inj_tid < 0)) {
-		elog("No worker thread to stop...\n");
+		vlog("No worker thread to stop...\n");
 		return;
 	}
 
@@ -1254,6 +1259,12 @@ static void stop_worker_thread(void)
 	vlog("Worker thread teardown is complete.\n");
 	inj_tid = -1;
 	worker_pthread = 0;
+}
+
+static void inj_atexit(void)
+{
+	inj_exiting = true;
+	stop_worker_thread();
 }
 
 /*

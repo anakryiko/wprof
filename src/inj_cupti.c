@@ -947,7 +947,10 @@ void finalize_cupti_activities(void)
 	if (err) /* not much we can do about that, but report it loudly */
 		elog("!!! CUDA dump finalization returned error: %d\n", err);
 
-	if (live) {
+	if (live && inj_exiting) {
+		vlog("Process is exiting, tearing down CUPTI subscription right away...\n");
+		cupti_finalize_cb(false /* do_finalize: unsafe off the callback */);
+	} else if (live) {
 		if (pipe2(cupti_fini_pipe_fds, O_CLOEXEC) < 0)
 			elog("Failed to create pipe FDs: %d!\n", -errno);
 
