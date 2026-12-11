@@ -70,7 +70,7 @@ enum req_pmu_layer {
 enum cuda_discover_strategy {
 	CUDA_DISCOVER_NONE, /* no automatic discovery */
 	CUDA_DISCOVER_SMI,  /* use nvidia-smi (default) */
-	CUDA_DISCOVER_PROC, /* find processes with libcupti.so */
+	CUDA_DISCOVER_PROC, /* scan /proc for libcupti.so (CUPTI) or libcuda.so (BPF) */
 };
 
 enum pystacks_discover_strategy {
@@ -211,6 +211,7 @@ struct env {
 	enum req_pmu_layer req_pmu_layer;	/* which request layer PMU counters are charged to */
 	enum tristate capture_scx;
 	enum tristate capture_cuda;
+	enum tristate capture_cuda_bpf;
 	enum tristate capture_pystacks;
 	enum tristate capture_pytrace;
 	enum tristate capture_pytorch;
@@ -311,6 +312,9 @@ struct env {
 	int *cuda_pids;
 	int cuda_pid_cnt;
 	enum cuda_discover_strategy cuda_discovery;
+	int *cuda_bpf_pids;
+	int cuda_bpf_pid_cnt;
+	enum cuda_discover_strategy cuda_bpf_discovery;
 
 	/* EXPERIMENTAL (Python stacks) */
 	int *pystacks_pids;

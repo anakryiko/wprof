@@ -1571,6 +1571,8 @@ skip_pytorch:
 		if (f->inverted ? (*flag != TRUE) : (*flag == TRUE))
 			cfg.capture_features |= f->cfg_bit;
 	}
+	if (env.capture_cuda_bpf == TRUE)
+		cfg.capture_features |= CFG_CAPTURE_CUDA;
 	file_pad(data_dump, 8);
 	off_t cfg_off = ftell(data_dump) - sizeof(struct wprof_data_hdr);
 	size_t cfg_sz = sizeof(cfg);

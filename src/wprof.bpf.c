@@ -2347,6 +2347,82 @@ int BPF_USDT(wprof_cuda_call, int domain, int cbid, __u32 corr_id)
 	return 0;
 }
 
+SEC("?uprobe.multi")
+int wprof_cuda_bpf_entry(struct pt_regs *ctx)
+{
+	u64 now_ts = bpf_ktime_get_ns();
+	struct task_struct *task = bpf_get_current_task_btf();
+
+	if (!should_trace_task(task, now_ts))
+		return 0;
+
+	struct task_state *s = task_state(task);
+	if (!s)
+		return 0;
+
+	/* Track runtime and driver nesting so only outermost calls are emitted. */
+	if (s->cuda_bpf_depth == 0) {
+		u64 cookie = bpf_get_attach_cookie(ctx);
+		s->cuda_bpf_ts = now_ts;
+		s->cuda_bpf_kind = cookie >> 32;
+		s->cuda_bpf_cbid = cookie;
+	}
+	s->cuda_bpf_depth++;
+
+	return 0;
+}
+
+SEC("?uretprobe.multi")
+int wprof_cuda_bpf_exit(struct pt_regs *ctx)
+{
+	u64 now_ts = bpf_ktime_get_ns();
+	struct task_struct *task = bpf_get_current_task_btf();
+	if (!should_trace_task(task, now_ts))
+		return 0;
+
+	struct task_state *s = task_state_peek(task);
+	/* A return can belong to a call that entered before the session started. */
+	if (!s || s->cuda_bpf_depth == 0)
+		return 0;
+
+	s->cuda_bpf_depth--;
+	if (s->cuda_bpf_depth != 0)
+		return 0;
+
+	struct wprof_event *e;
+	struct bpf_dynptr *dptr;
+	struct stack_trace *tr = NULL;
+	size_t fix_sz = EV_SZ(cuda_api);
+
+	if (requested_stack_traces & ST_CUDA)
+		tr = grab_stack_trace_user(ctx, NULL, ST_CUDA);
+	size_t tr_sz = scratch_sz(tr);
+
+	DEF_TASK_INFOS(tis, 1);
+	task_infos_init(&tis.infos);
+	task_infos_add(&tis.infos, task, s);
+	size_t tasks_sz = tis.infos.data_sz;
+
+	/* Use entry time so merge orders completed API calls by their start. */
+	emit_task_event_dyn(e, dptr, fix_sz, tr_sz + tasks_sz, EV_CUDA_API, s->cuda_bpf_ts, task) {
+		e->cuda_api.end_ts = now_ts;
+		e->cuda_api.kind = s->cuda_bpf_kind;
+		e->cuda_api.cbid = s->cuda_bpf_cbid;
+		e->cuda_api.corr_id = 0;
+		e->cuda_api.ret_val = (u32)PT_REGS_RC(ctx);
+		if (tr) {
+			emit_stack_trace(tr, dptr, fix_sz);
+			e->flags |= ST_CUDA;
+		}
+		if (tasks_sz)
+			e->flags |= task_infos_emit(&tis.infos, dptr, fix_sz + tr_sz);
+	}
+
+	put_stack_trace(tr);
+
+	return 0;
+}
+
 /* ==================== UTRACE (user-defined tracing) ==================== */
 
 struct {
