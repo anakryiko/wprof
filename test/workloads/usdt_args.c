@@ -5,6 +5,6 @@ int main(void)
 {
 	for (;;) {
 		USDT(test, ints, 3U, -3);
-		usleep(100 * 1000);
+		usleep(10 * 1000);
 	}
 }
