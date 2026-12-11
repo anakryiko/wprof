@@ -1,6 +1,9 @@
+from contextlib import contextmanager
 from multiprocessing.process import BaseProcess
 from pathlib import Path
+from unittest.mock import ANY
 import ctypes
+import mmap
 import os
 import re
 import subprocess
@@ -10,6 +13,17 @@ from tests import Artifacts, Sh, assert_equal, assert_events, assert_no_events, 
 
 
 WORKLOADS = Path(__file__).resolve().parents[1] / "workloads/.output"
+
+
+class _NonList:
+    def __eq__(self, other: object) -> bool:
+        return not isinstance(other, list)
+
+    def __repr__(self) -> str:
+        return "NON_LIST"
+
+
+NON_LIST = _NonList()
 
 
 def read_dev_zero():
@@ -109,13 +123,15 @@ def kprobe_file_selector(sh: Sh) -> None:
     check_read_probe(sh, reader, "kspan:__x64_sys_read@fs/read_write.c")
 
 
+def check_error(sh: Sh, options: str, error: str, *, no_dwarf: bool = False, **substitutions: object) -> None:
+    proc, artifacts = sh.wprof_capture_json(f"-d 10ms {options}", check=False, no_dwarf=no_dwarf, **substitutions)
+    assert proc.returncode > 0, f"{proc.args} exited with status {proc.returncode}"
+    assert error in artifacts.stderr, f"{proc.args}: expected {error!r}\n{artifacts.stderr}"
+
+
 def check_unresolved_probe(sh: Sh, selector: str, *, no_dwarf: bool = False) -> None:
-    process, artifacts = sh.wprof_capture_json(
-        "-d 1s -U $selector", selector=selector, no_dwarf=no_dwarf, check=False,
-    )
-    assert process.returncode > 0, f"{selector} exited with status {process.returncode}"
     error = f"utrace: failed to resolve kernel probe '{selector}': -ESRCH"
-    assert error in artifacts.stderr, artifacts.stderr
+    check_error(sh, "-U $selector", error, selector=selector, no_dwarf=no_dwarf)
 
 
 # - Without vmlinux DWARF, func fires and func@file gives an error.
@@ -222,9 +238,8 @@ def kprobe_offsets(sh: Sh) -> None:
 # - k: with an invalid offset gives an attachment error.
 @test
 def kprobe_invalid_offset(sh: Sh) -> None:
-    process, artifacts = sh.wprof_capture_json("-d 1s -U k:simple_read_from_buffer+0x7fffffff", check=False)
-    assert process.returncode > 0, f"invalid offset exited with status {process.returncode}"
-    assert "utrace: failed to attach kprobe to 'simple_read_from_buffer' at 0x" in artifacts.stderr, artifacts.stderr
+    check_error(sh, "-U k:simple_read_from_buffer+0x7fffffff",
+                "utrace: failed to attach kprobe to 'simple_read_from_buffer' at 0x")
 
 
 def read_sysfs_file_workload(path: str) -> None:
@@ -585,15 +600,22 @@ def raw_tracepoint_slots(sh: Sh) -> None:
     assert any(vars(e.args) == {"fd": 42, "result": 17} for e in exits), "missing read(42) returning 17"
 
 
+@contextmanager
+def read_bpf_target(*args: str):
+    command = privileged([str(WORKLOADS / "sys_read_freplace_target"), *args])
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as loader:
+        prog_id = loader.stdout.readline().strip()
+        assert prog_id.isdecimal(), f"BPF workload did not report a program ID: {prog_id!r}"
+        yield prog_id
+    assert_equal(loader.returncode, 0)
+
+
 # - Capture fentry arguments and the fexit return value
 #   to exercise READ_ARG with the UTRACE_PF_FENTRY flag set.
 @test
 def bpf_span_args_and_return(sh: Sh) -> None:
     reader = sh.fork(read_loop)
-    command = privileged([str(WORKLOADS / "sys_read_freplace_target")])
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as loader:
-        prog_id = loader.stdout.readline().strip()
-        assert prog_id.isdecimal(), f"BPF workload did not report a program ID: {prog_id!r}"
+    with read_bpf_target() as prog_id:
         # Kernel side call chain:
         #   read(2) -> syscalls:sys_enter_read -> on_read -> global_read(fd, count)
         #
@@ -604,7 +626,6 @@ def bpf_span_args_and_return(sh: Sh) -> None:
         _, artifacts = sh.wprof_capture_json(
             "-d 1s -p $pid -U 'bpfspan:$prog_id:global_read (arg:fd, arg:count, arg:ret)'",
             pid=reader.pid, prog_id=prog_id)
-    assert_equal(loader.returncode, 0)
     assert_events(artifacts.json.select(name="global_read"), [
         {"t": "utrace_entry", "args": {"fd": 42, "count": 17}},
         {"t": "utrace_exit", "args": {"ret": 59}},
@@ -790,3 +811,495 @@ def signed_and_unsigned_return(sh: Sh) -> None:
            -U 'kret:__x64_sys_read (arg:ret::cast<u8>:u64/name(zx)) | name:zero |'""", pid=reader.pid)
     assert_events(artifacts.json.select(name="sign"), {"t": "utrace_instant", "args": {"sx": 0xffffffffffffff80}})
     assert_events(artifacts.json.select(name="zero"), {"t": "utrace_instant", "args": {"zx": 0x80}})
+
+
+# Syntax for arguments capture looks as follows specification:
+#
+#   <capture> ::= "arg:" "*"
+#               | "arg:" <base> <accessor>* (":" <explicit-type>)? ("/" <modifier>)*
+#
+# The tests below exercise each syntactic element independently and
+# in combination. The goal is to keep main branches in utrace.c:augment_cfg_args()
+# covered.
+
+
+# Focus on possible <base> forms:
+#
+#   <base> ::= <integer> | "ret" | <ident>
+#
+# The <base> interpretation depends on probe kind.
+# This test checks various arg:<base> and probe kind combinations.
+@test
+def resolve_arg_name(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    prog_id = sh.enter_context(read_bpf_target())
+    _, artifacts = sh.wprof_capture_json("""
+        -d 1s -p $pid
+        -U 'tp:syscalls:sys_enter_read   (arg:0, arg:count)           | name:tp      |'
+        -U 'raw_tp:sched_switch          (arg:prev.pid)               | name:raw_tp  |'
+        -U 'k:__x64_sys_read             (arg:regs.di)                | name:k       |'
+        -U 'kret:__x64_sys_read          (arg:ret)                    | name:kret    |'
+        -U 'kspan:__x64_sys_read         (arg:regs.dx, arg:ret)       | name:kspan   |'
+        -U 'bpfspan:$prog_id:global_read (arg:fd, arg:count, arg:ret) | name:bpfspan |'
+        """, pid=reader.pid, prog_id=prog_id)
+
+    cases = [
+        ("tp",      [("utrace_instant", {"__syscall_nr": 0, "count": 17})]),
+        ("raw_tp",  [("utrace_instant", {"pid": reader.pid})]),
+        ("k",       [("utrace_instant", {"di": 42})]),
+        ("kret",    [("utrace_instant", {"ret": 17})]),
+        ("kspan",   [("utrace_entry", {"dx": 17}), ("utrace_exit", {"ret": 17})]),
+        ("bpfspan", [("utrace_entry", {"fd": 42, "count": 17}), ("utrace_exit", {"ret": 59})]),
+    ]
+    for name, events in cases:
+        expected = [{"name": name, "t": t, "args": args} for t, args in events]
+        assert_events(artifacts.json.select(name=name), expected)
+
+    missing = "failed to resolve argument 'missing'"
+    binary = WORKLOADS / "usdt_args"
+    for spec, error in [
+        ("kret:__x64_sys_read(arg:0)", "return probes only support arg:ret captures, not arg:0"),
+        ("k:__x64_sys_read(arg:ret)", "arg:ret is only valid on return/span probes"),
+        ("kspan:wake_up_new_task(arg:1)", "argument index 1 out of range (probe has 1 argument)"),
+        ("kspan:wake_up_new_task(arg:ret)", "returns void; arg:ret is not available"),
+        ("tp:syscalls:sys_enter_read(arg:missing)", missing),
+        ("raw_tp:sched_switch(arg:missing)", missing),
+        ("kspan:__x64_sys_read(arg:missing)", missing),
+        (f"bpf:{prog_id}:global_read(arg:missing)", missing),
+        (f"usdt:test:ints(path:{binary},arg:missing)", "name-based arg references not supported"),
+    ]:
+        check_error(sh, "-U $spec", error, spec=spec)
+
+
+# Can't meaningfully test arg:ctx w/o accessor specifications,
+# so keeping it separate from resolve_arg_name test.
+@test
+def resolve_arg_name_bpf_ctx(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    with read_bpf_target() as prog_id:
+        _, artifacts = sh.wprof_capture_json(
+            "-d 1s -p $pid -U 'bpf:$prog_id (arg:ctx::cast<struct syscall_trace_enter *>.args[0])'",
+            pid=reader.pid, prog_id=prog_id)
+    assert_events(artifacts.json.select(name="on_read"), {"t": "utrace_instant", "args": {"args": 42}})
+
+
+# Focus on the following capture specification syntax:
+#
+#   <capture> ::= "arg:" "*"
+#               | ...
+#
+# Check that arg:* adds only missing arguments, whether explicit arguments
+# come before or after it. For span and return probes, check arg:ret the same way.
+@test
+def expand_wildcard_args(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    fd_count = {"fd": 42, "count": 17}
+    ret = {"ret": 59}
+    instant = [{"t": "utrace_instant", "args": fd_count}]
+    span = [{"t": "utrace_entry", "args": fd_count}, {"t": "utrace_exit", "args": ret}]
+    returned = [{"t": "utrace_instant", "args": ret}]
+    cases = {
+        "c1":  ("bpf",     "arg:*",                    instant),
+        "c2":  ("bpf",     "arg:fd, arg:count, arg:*", instant),
+        "c3":  ("bpf",     "arg:fd, arg:*",            instant),
+        "c4":  ("bpf",     "arg:*, arg:count",         instant),
+        "c5":  ("bpf",     "arg:count, arg:*",         instant),
+        "c6":  ("bpfspan", "arg:*",                    span),
+        "c7":  ("bpfspan", "arg:fd, arg:*",            span),
+        "c8":  ("bpfspan", "arg:*, arg:ret",           span),
+        "c9":  ("bpfret",  "arg:*",                    returned),
+        "c10": ("bpfret",  "arg:ret",                  returned),
+        "c11": ("bpfret",  "arg:ret, arg:*",           returned),
+    }
+    selectors = " ".join(f"-U '{kind}:$prog_id:global_read ({args}) | name:{name} |'"
+                         for name, (kind, args, _) in cases.items())
+    with read_bpf_target() as prog_id:
+        _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid, prog_id=prog_id)
+    for name, (_, _, expected) in cases.items():
+        assert_events(artifacts.json.select(name=name), [{"name": name, **event} for event in expected])
+
+
+# Exact arguments count in arg:* is computed differently for different probe kinds.
+@test
+def expand_wildcard_args_cnt(sh: Sh) -> None:
+    def workload() -> None:
+        with open("/dev/zero", "rb", buffering=0) as zero:
+            while True:
+                zero.read(17)
+                os.getpid()
+                mmap.mmap(-1, mmap.PAGESIZE).close()
+                time.sleep(0.01)
+
+    reader = sh.fork(workload)
+    binary = WORKLOADS / "usdt_args"
+    worker = sh.run_binary(binary)
+    # Both workloads sleep for 10 ms, allowing several iterations per capture.
+    _, artifacts = sh.wprof_capture_json("""
+        -d 50ms -p $reader -p $worker
+        -U 'tp:syscalls:sys_enter_read         (arg:*) | name:tp |'
+        -U 'raw_tp:sys_enter                   (arg:*) | name:raw_tp |'
+        -U 'raw_tp:sys_enter      (arg:regs.di, arg:*) | name:raw_tp_di |'
+        -U 'k:read_zero                        (arg:*) | name:k |'
+        -U 'kret:read_zero                     (arg:*) | name:kret |'
+        -U 'k:__x64_sys_getpid                 (arg:*) | name:sys_getpid |'
+        -U 'k:do_mmap                          (arg:*) | name:do_mmap |'
+        -U 'usdt:test:ints       (path:$binary, arg:*) | name:usdt |'
+        -U 'u:usleep              (pid:$worker, arg:*) | name:u |'
+        -U 'uret:usleep           (pid:$worker, arg:*) | name:uret |'
+        """, reader=reader.pid, worker=worker.pid, binary=binary)
+
+    cases = {
+        # tracefs fields, excluding common fields
+        "tp":         ("__syscall_nr", "fd", "buf", "count"),
+        # raw tracepoint prototype, excluding the hidden data pointer
+        "raw_tp":     ("regs", "id"),
+        # Selecting regs.di leaves the whole regs argument eligible for arg:*.
+        "raw_tp_di":  ("di", "regs", "id"),
+        # as in kernel BTF prototype
+        "k":          ("file", "buf", "count", "ppos"),
+        # only "ret" for ret probes
+        "kret":       ("ret",),
+        # __x64_sys_getpid is defined in assembly and does not have BTF definition,
+        # hence all x86 6 argument registers are captured for it.
+        "sys_getpid": ("arg0", "arg1", "arg2", "arg3", "arg4", "arg5"),
+        # do_mmap has nine parameters, wprof captures only first 6 on x86.
+        "do_mmap":    ("file", "addr", "len", "prot", "flags", "vm_flags"),
+        # operand count from the USDT note
+        "usdt":       ("arg0", "arg1"),
+        # six x86-64 argument registers
+        "u":          ("arg0", "arg1", "arg2", "arg3", "arg4", "arg5"),
+        "uret":       ("ret",),
+    }
+    for name, arg_names in cases.items():
+        # The JSON decoder collects repeated argument names into a list.
+        args = dict.fromkeys(arg_names, NON_LIST)
+        assert_events(artifacts.json.select(name=name), {"t": "utrace_instant", "args": args})
+
+
+# Check that arg:* is not fooled by renamed parameters.
+@test
+def expand_wildcard_args_renamed(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    _, artifacts = sh.wprof_capture_json(
+        "-d 1s -p $pid -U 'tp:syscalls:sys_enter_read (arg:count/name(bytes), arg:*)'",
+        pid=reader.pid)
+    assert_events(artifacts.json.select(name="sys_enter_read"), {
+        "t": "utrace_instant",
+        "args": {"__syscall_nr": 0, "fd": 42, "buf": ANY, "bytes": 17},
+    })
+
+
+# Argument accessors can be selected via the following syntax:
+#
+#   <accessor> ::= "." <ident>
+#                | "[" <integer> "]"
+#                | "::" "cast" "<" <cast-type> ">"
+#                | "::" "container_of" "<" <btf-name> "," <ident> ">"
+#
+# Exercise the `"." <ident>` logic in this test case.
+@test
+def arg_field_accessors(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    prog_id = sh.enter_context(read_bpf_target("arg_field_accessors_test_target"))
+    target = f"bpf:{prog_id}:field_accessors_test_target"
+    cases = {
+        # p is a struct foo *, should be able to read `foo` members through it.
+        "c1": ("arg:p.value",             {"value": 42}),
+        # Check following pointer chains.
+        "c2": ("arg:p.parent.value",      {"value": 7}),
+        # pp is a struct foo **, reading `foo` members through two indirections
+        # works for top-level parameters.
+        "c3": ("arg:pp.value",            {"value": 42}),
+        # In program BTF `pid` at offset zero.
+        # Check that kernel BTF is used to read pid from a proper offset.
+        "c4": ("arg:p.task.pid",          {"pid": reader.pid}),
+        # The program stores a 64-bit enum with a nonzero high word.
+        # Check that kernel BTF is used to read enum as 32 bits value.
+        "c5": ("arg:p.map_type",          {"map_type": 2}),
+        # In program BTF only struct signal_struct only has a forward declaration.
+        # Check that kernel BTF is used to resolve the `nr_threads` field name.
+        "c6": ("arg:p.signal.nr_threads", {"nr_threads": 1}),
+        # Both `nested` and `second` have nonzero offsets,
+        # check that read accumulates this offset.
+        "c7": ("arg:p.nested.second",     {"second": 19}),
+        # Program BTF defines a signed 64-bit enum. A 32-bit read would yield zero.
+        "c8": ("arg:p.wide_enum",         {"wide_enum": -(1 << 40)}),
+    }
+    selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (args, _) in cases.items())
+    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    for name, (_, expected) in cases.items():
+        assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
+
+    for args, error in [
+        ("arg:scalar.value",     "cannot select field 'value' from a scalar value"),
+        ("arg:p.value.foo",      "cannot select field 'foo' from a non-struct type"),
+        ("arg:p.children.value", "field 'value' would require more than one implicit pointer dereference"),
+        ("arg:ppp.value",        "field 'value' would require more than one implicit pointer dereference"),
+        ("arg:p.missing",        "field 'missing' not found"),
+        ("arg:p.flag",           "field 'flag' is a bitfield or not byte-aligned (unsupported)"),
+    ]:
+        check_error(sh, "-U $spec", error, spec=f"{target} ({args})")
+
+
+# Test cases for array accessors:
+#
+#   <accessor> ::= ...
+#                | "[" <integer> "]"
+#                | ...
+@test
+def arg_arrelem_accessors(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    prog_id = sh.enter_context(read_bpf_target("arg_arrelem_accessors_test_target"))
+    target = f"bpf:{prog_id}:arrelem_accessors_test_target"
+    cases = {
+        # The argument itself points to the first int.
+        "c1": ("arg:values[2]", {"values": 33}),
+        # The ptr field holds the address from which indexing starts.
+        "c2": ("arg:p.ptr[1]",  {"ptr": 22}),
+        # Program BTF declares array element type as 8-byte value.
+        # Check that kernel BTF is used to read it as a 4-byte value.
+        "c3": ("arg:p.enum_array[1]", {"enum_array": 2}),
+        # Check interaction with cast<> accessor.
+        "c4": ("arg:p.enum_array[1]::cast<u64>", {"enum_array": (1 << 32) | 2}),
+        # Reading the second field of the second item needs both offsets.
+        "c5": ("arg:p.items[1].second", {"second": 44}),
+    }
+    selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (args, _) in cases.items())
+    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    for name, (_, expected) in cases.items():
+        assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
+
+    for args, error in [
+        ("arg:values::cast<void *>[0]", "array element access needs a value type or leading ::cast"),
+        # Reading p and following seven next pointers uses all eight reads before [0].
+        ("arg:p" + ".next" * 8 + "[0]", "too many compiled read operations (max 8)"),
+        ("arg:p.scalar[0]", "cannot take an array element of a non-pointer, non-array value"),
+        ("arg:values::cast<kernel_enum_alias_t>[0]", "array value has no address to read from"),
+        ("arg:p.opaque[0]", "cannot determine array element size"),
+    ]:
+        check_error(sh, "-U $spec", error, spec=f"{target} ({args})")
+    check_error(sh, "-U k:wake_up_new_task(arg:0.comm[-1])", "expected a non-negative array element inside '[]'")
+
+
+# Test cases for container_of accessors:
+#
+# <accessor> ::= ...
+#              | "::" "container_of" "<" <btf-name> "," <ident> ">"
+#              | ...
+@test
+def arg_container_of(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    prog_id = sh.enter_context(read_bpf_target("arg_container_of_test_target"))
+    target = f"bpf:{prog_id}:container_of_test_target"
+    cases = {
+        # tag points inside the struct. Recover the struct to read the preceding word.
+        "c1": ("arg:tag::container_of<struct container_sample,tag>.word.value", {"value": -1}),
+        # The ptr field holds NULL. Its address still identifies the enclosing struct.
+        "c2": ("arg:p.ptr::container_of<struct container_sample,ptr>.tag", {"tag": 42}),
+        # Both union members start at offset zero. Read the signed -1 through its unsigned member.
+        "c3": ("arg:p.word.value::container_of<union container_word,value>.bits", {"bits": 0xffffffff}),
+        # Program BTF only declares the filed `pid` in struct task_struct.
+        # Check that container_of uses kernel BTF to find the offset of tgid.
+        "c4": ("arg:task.tgid::container_of<struct task_struct,tgid>.pid", {"pid": reader.pid}),
+    }
+    selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (args, _) in cases.items())
+    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    for name, (_, expected) in cases.items():
+        assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
+
+    for args, error in [
+        ("arg:tag::container_of<struct missing,tag>", "type 'struct missing' not found"),
+        ("arg:tag::container_of<struct container_sample *,tag>", "container_of type must not be a pointer"),
+        ("arg:tag::container_of<int,tag>", "container_of type is not a struct or union"),
+        ("arg:tag::container_of<union container_word,missing>", "container member 'missing' not found"),
+        ("arg:tag::container_of<struct container_sample,flag>", "container member 'flag' is a bitfield"),
+        ("arg:tag::container_of<struct container_sample,deep>", "failed to resolve container member 'deep'"),
+        ("arg:scalar::container_of<struct container_sample,tag>", "container_of needs a pointer value or addressed member"),
+        ("arg:tag::container_of<struct container_sample,ptr>", "container_of current type does not match member 'ptr'"),
+    ]:
+        check_error(sh, "-U $spec", error, spec=f"{target} ({args})")
+
+
+# Test cases for cast accessors:
+#
+# <accessor> ::= ...
+#              | "::" "cast" "<" <cast-type> ">"
+#              | ...
+@test
+def arg_cast(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    prog_id = sh.enter_context(read_bpf_target("arg_field_accessors_test_target"))
+    bpf = f"bpf:{prog_id}:field_accessors_test_target"
+    kprobe = "k:read_zero"
+    cases = {
+        # Program BTF declares an eight-byte enum. The kernel enum reads only its low word.
+        "c1": (bpf, "arg:p.map_type::cast<enum bpf_map_type>", {"map_type": 2}),
+        # Reading the same field as u64 includes the high word.
+        "c2": (bpf, "arg:p.map_type::cast<u64>", {"map_type": (1 << 32) | 2}),
+        # Only program BTF defines struct foo. Follow the cast pointer to the parent.
+        "c3": (bpf, "arg:p.parent::cast<struct foo *>.value", {"value": 7}),
+        # The 'count' parameter value is 17, or 0x11 in hex
+        "c4": (kprobe, "arg:count::cast<void *>:ptr", {"count": "0x11"}),
+    }
+    selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (target, args, _) in cases.items())
+    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    for name, (_, _, expected) in cases.items():
+        assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
+
+    for target, args, error in [
+        (bpf, "arg:p::cast<u8,u16>", "operator 'cast' expects 1 argument, got 2"),
+        (bpf, "arg:p::other<u8>", "unsupported accessor operator 'other'"),
+        (bpf, "arg:p::cast<*>", "invalid cast type"),
+        (bpf, "arg:p::cast<int **>", "pointer-to-pointer casts are not supported"),
+        (bpf, "arg:p::cast<void>", "cannot cast to void"),
+        # The BPF probe searches both kernel and program BTF.
+        (bpf, "arg:p::cast<wprof_missing_t>", "type 'wprof_missing_t' not found"),
+        # A kprobe has only kernel BTF, so it cannot resolve the type used by c3.
+        (kprobe, "arg:count::cast<struct foo *>", "type 'struct foo' not found"),
+    ]:
+        check_error(sh, "-U $spec", error, spec=f"{target} ({args})")
+
+
+# Test cases for explicit type specification:
+#
+#   <capture> ::= ...
+#               | "arg:" ... (":" <explicit-type>)? ...
+#
+#   <explicit-type> ::= "u8" | "u16" | "u32" | "u64" | "s8" | "s16" | "s32" | "s64"
+#                     | "int" | "long" | "ptr" | "str"
+@test
+def arg_explicit_type(sh: Sh) -> None:
+    # The forked writer inherits the buffer at the same address.
+    buf = ctypes.create_string_buffer(b"wprof")
+    addr = ctypes.addressof(buf)
+
+    def write_loop() -> None:
+        fd = os.memfd_create("wprof")
+        while True:
+            os.pwrite(fd, buf, 0)
+            time.sleep(0.01)
+
+    writer = sh.fork(write_loop)
+    cases = {
+        "u8":   ctypes.c_uint8(addr).value,
+        "u16":  ctypes.c_uint16(addr).value,
+        "u32":  ctypes.c_uint32(addr).value,
+        "u64":  addr,
+        "s8":   ctypes.c_int8(addr).value,
+        "s16":  ctypes.c_int16(addr).value,
+        "s32":  ctypes.c_int32(addr).value,
+        "s64":  addr,
+        "int":  ctypes.c_int32(addr).value,
+        "long": addr,
+        "ptr":  hex(addr),
+        "str":  "wprof",
+    }
+    selectors = " ".join(f"-U 'k:vfs_write (arg:buf:{t}) | name:{t} |'" for t in cases)
+    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=writer.pid)
+    for t, expected in cases.items():
+        assert_events(artifacts.json.select(name=t), {"name": t, "t": "utrace_instant", "args": {"buf": expected}})
+
+    check_error(sh, "-U k:vfs_write(arg:0:u9)", "unknown arg type")
+
+
+# A bare argument of type struct __kernel_timespec * captures its address.
+@test
+def arg_inferred_ptr(sh: Sh) -> None:
+    delay = (ctypes.c_long * 2)(0, 10_000_000)  # struct timespec, 10 ms
+
+    def sleep_loop() -> None:
+        nanosleep = ctypes.CDLL(None).nanosleep
+        while True:
+            nanosleep(ctypes.byref(delay), None)
+
+    sleeper = sh.fork(sleep_loop)
+    _, artifacts = sh.wprof_capture_json("-d 50ms -p $pid -U 'k:get_timespec64 (arg:uts)'", pid=sleeper.pid)
+    assert_events(artifacts.json.select(name="get_timespec64"),
+                  {"t": "utrace_instant", "args": {"uts": hex(ctypes.addressof(delay))}})
+
+
+# Arguments of unknown type are captured as u64 values.
+@test
+def arg_unknown_type(sh: Sh) -> None:
+    def workload() -> None:
+        atoll = ctypes.CDLL(None).atoll
+        atoll.argtypes = [ctypes.c_char_p]
+        atoll.restype = ctypes.c_longlong
+        while True:
+            atoll(b"-4294967296")
+            time.sleep(0.01)
+
+    worker = sh.fork(workload)
+    # A uretprobe has no return type information. Bare arg:ret must read -2**32 as u64.
+    _, artifacts = sh.wprof_capture_json(
+        "-d 50ms -p $pid -U 'uret:atoll (pid:$pid, arg:ret)'", pid=worker.pid)
+    assert_events(artifacts.json.select(name="atoll"), {"t": "utrace_instant", "args": {"ret": 0xffffffff00000000}})
+
+
+# Test cases for modifiers:
+#
+#   <capture> ::= ...
+#               | "arg:" ... ("/" <modifier>)*
+#
+#   <modifier> ::= "x" | "hex"
+#                | "name" "(" <ident> ")"
+#                | "map" "(" <entry> ("," <entry>)* ","? ")"
+#
+#   <entry> ::= <integer> "=" <label>
+@test
+def arg_modifiers(sh: Sh) -> None:
+    reader = sh.fork(read_loop)
+    _, artifacts = sh.wprof_capture_json("""
+        -d 50ms -p $pid -U 'tp:syscalls:sys_enter_read (
+            arg:fd/x,
+            arg:count/name(bytes),
+            arg:fd/name(input)/x/map(0x2a=reader,1=stdout,),
+            arg:count/map(1=single),
+            arg:count/map(1=single)/hex/name(length))'
+        """, pid=reader.pid)
+    assert_events(artifacts.json.select(name="sys_enter_read"), {
+        "t": "utrace_instant",
+        "args": {"fd": "0x2a", "bytes": 17, "input": "reader", "count": "17", "length": "0x11"},
+    })
+
+    for arg, error in [
+        ("arg:*/x",                 "arg:* does not accept suffixes"),
+        ("arg:0/hex(1)",            "'hex' takes no arguments"),
+        ("arg:0/name(1fd)",         "invalid argument display name"),
+        ("arg:0/map(1=on,1=off)",   "duplicate map key 1"),
+        ("arg:buf/invalid",         "unknown arg modifier 'invalid'"),
+        ("arg:buf:str/x",           "/x supports integer (u8..s64) and ptr args, not 'str'"),
+        ("arg:buf/x",               "/x supports integer (u8..s64) and ptr args, but 'buf' is neither"),
+        ("arg:file:ptr/map(0=nil)", "/map supports integer (u8..s64) args, not 'ptr'"),
+        ("arg:file/map(0=nil)",     "/map supports integer (u8..s64) args, but 'file' is not"),
+    ]:
+        check_error(sh, "-U $spec", error, spec=f"k:vfs_write ({arg})")
+
+
+# Invalid arg: selectors not covered by previous cases.
+@test
+def arg_errors(sh: Sh) -> None:
+    prog_id = sh.enter_context(read_bpf_target("arg_terminal_test_target"))
+    target = f"bpf:{prog_id}:terminal_test_target"
+    for args, error in [
+        ("arg:0.",                       "expected field name after '.'"),
+        ("arg:0::cast<u8,>",             "empty trailing operator argument"),
+        ("arg:*, arg:*",                 "duplicate arg:*"),
+        ("arg:p:str",                    ":str requires a char pointer"),
+        ("arg:p.numbers",                "only char arrays are supported"),
+        ("arg:p::cast<terminal_text_t>", "char array has no fixed address to read from"),
+        ("arg:p.tail",                   "char array has no fixed address to read from"),
+        ("arg:p.text:u64",               "char array only supports :str"),
+        ("arg:p[0]",                     "capturing a whole struct/union is not supported"),
+        ("arg:p.real",                   "unsupported value type"),
+        ("arg:p.wide",                   "value has unsupported size 16"),
+        ("arg:p.numbers[0]:str",         ":str requires char * or char[]"),
+        # Reading p and eight next pointers takes nine reads.
+        ("arg:p" + ".next" * 8,          "too many compiled read operations (max 8)"),
+    ]:
+        check_error(sh, "-U $spec", error, spec=f"{target} ({args})")
+
+    for arg in ("arg:0", "arg:ret"):
+        args = ", ".join([arg] * 9)
+        check_error(sh, "-U $spec", "too many arguments (max 8 per probe entry/exit side)",
+                    spec=f"kspan:__x64_sys_read ({args})")
