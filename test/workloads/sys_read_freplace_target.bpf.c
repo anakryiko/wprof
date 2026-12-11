@@ -127,7 +127,7 @@ struct container_sample {
 #undef FOUR_ANON_STRUCTS
 };
 
-__weak int container_of_test_target(struct container_sample *p, int *tag, int scalar, struct task_struct *task)
+__weak int container_of_test_target(struct container_sample *p, int *tag, int scalar, struct task_struct *task __arg_trusted)
 {
 	return 0;
 }
