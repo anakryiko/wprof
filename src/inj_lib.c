@@ -268,6 +268,7 @@ static void reset_eventfd(int fd)
 }
 
 static bool session_ended;
+bool inj_exiting;
 
 /* ==================== Chunked data-stream writer ==================== */
 
@@ -612,7 +613,7 @@ int cuda_dump_finalize(void)
 	/* finalize the headerless data stream: just flush and close */
 	chunker_finalize(&cuda_chunker);
 
-	/* write the resource pool: header followed by the string pool */
+	/* write the resource pool: header, device records, then the string pool */
 	const char *strs = strset__data(cuda_respool_strs);
 	size_t strs_sz = strset__data_size(cuda_respool_strs);
 
@@ -622,12 +623,19 @@ int cuda_dump_finalize(void)
 	hdr.sess_end_ns = run_ctx->sess_end_ts;
 	hdr.strs_sz = strs_sz;
 	hdr.cfg.dummy = 0;
+	const struct wcuda_device *devs = cuda_devices(&hdr.dev_cnt);
 
 	inj_untrack_dump_fd(fileno(cuda_respool_dump));
 
 	if (fwrite(&hdr, sizeof(hdr), 1, cuda_respool_dump) != 1) {
 		err = -errno;
 		elog("Failed to fwrite() CUDA resource pool header: %d\n", err);
+		return err;
+	}
+
+	if (fwrite(devs, sizeof(*devs), hdr.dev_cnt, cuda_respool_dump) != hdr.dev_cnt) {
+		err = -errno;
+		elog("Failed to write CUDA devices to CUDA resource pool: %d\n", err);
 		return err;
 	}
 
@@ -722,6 +730,8 @@ static int setup_session_timer(int *timer_fd_out, long timeout_ms, enum epoll_ki
 	return 0;
 }
 
+static void inj_atexit(void);
+
 static int handle_msg(struct inj_msg *msg, int *fds, int fd_cnt)
 {
 	int err = 0;
@@ -813,6 +823,8 @@ static int handle_msg(struct inj_msg *msg, int *fds, int fd_cnt)
 		}
 
 		run_ctx->cuda_feat_state = FEAT_READY;
+		if (atexit(inj_atexit) != 0)
+			elog("Failed to register atexit handler; process exit during the session may crash in CUPTI\n");
 		vlog("CUDA feature ready.\n");
 		break;
 	}
@@ -1207,7 +1219,7 @@ static void stop_worker_thread(void)
 	int ret;
 
 	if ((use_pthread && worker_pthread == 0) || (!use_pthread && inj_tid < 0)) {
-		elog("No worker thread to stop...\n");
+		vlog("No worker thread to stop...\n");
 		return;
 	}
 
@@ -1247,6 +1259,12 @@ static void stop_worker_thread(void)
 	vlog("Worker thread teardown is complete.\n");
 	inj_tid = -1;
 	worker_pthread = 0;
+}
+
+static void inj_atexit(void)
+{
+	inj_exiting = true;
+	stop_worker_thread();
 }
 
 /*

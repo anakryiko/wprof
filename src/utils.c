@@ -944,6 +944,14 @@ void log_printf(int verbosity, const char *fmt, ...)
 	errno = old_errno;
 }
 
+/* 16 raw UUID bytes as an 8-4-4-4-12 hex string, in an sfmt() buffer */
+const char *uuid_str(const u8 uuid[16])
+{
+	return sfmt("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		    uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
+		    uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
+}
+
 /* Generate a random RFC 4122 version 4 UUID string (36 chars + NUL). */
 void gen_uuid(char out[UUID_STR_LEN])
 {
@@ -952,8 +960,5 @@ void gen_uuid(char out[UUID_STR_LEN])
 	getrandom(b, sizeof(b), 0);
 	b[6] = (b[6] & 0x0f) | 0x40;	/* version 4 */
 	b[8] = (b[8] & 0x3f) | 0x80;	/* variant 1 (RFC 4122) */
-	snprintf(out, UUID_STR_LEN,
-		 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-		 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-		 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+	snprintf(out, UUID_STR_LEN, "%s", uuid_str(b));
 }

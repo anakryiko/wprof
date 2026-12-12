@@ -83,6 +83,41 @@ The first line contains session metadata. Example:
 | `pmus`              | array of string | PMU counter names (e.g., `["instructions","cycles"]`, `[]` if none)    |
 | `metadata`          | object          | *(optional)* Capture environment: `uuid`, `hostname`, `kernel`, `arch` |
 | `extras`            | array of string | *(optional)* Non-default capture options, as command-line fragments    |
+| `cuda_devices`      | array of object | *(optional)* GPUs used by traced CUDA processes (see below)            |
+
+Each `cuda_devices` entry is one GPU used by one traced process, in PCI bus
+order. Processes excluded by replay filters are omitted. Fields from `name` on
+are absent if the process had no device info for that GPU. Field meanings
+follow `cudaDeviceProp`.
+
+| Field                     | Type   | Description                                                                               |
+|---------------------------|--------|-------------------------------------------------------------------------------------------|
+| `pid`                     | int    | Host PID of the traced process                                                            |
+| `pcomm`                   | string | Process name                                                                              |
+| `id`                      | int    | Process's CUDA ordinal, as `device_id` of CUDA events (subject to `CUDA_VISIBLE_DEVICES`) |
+| `name`                    | string | Device name (e.g., `"NVIDIA H100"`)                                                       |
+| `uuid`                    | string | Physical GPU UUID, as in `nvidia-smi -L` without the `GPU-` prefix                        |
+| `pci_bus_id`              | string | PCI address, `domain:bus:device.0`                                                        |
+| `driver_version`          | int    | CUDA driver version, as `cuDriverGetVersion()` (e.g., `13000`)                            |
+| `cupti_version`           | int    | CUPTI version, as `cuptiGetVersion()`                                                     |
+| `compute_major`           | int    | Compute capability, major                                                                 |
+| `compute_minor`           | int    | Compute capability, minor                                                                 |
+| `total_mem`               | int    | Global memory, bytes                                                                      |
+| `num_sms`                 | int    | Number of SMs                                                                             |
+| `warp_size`               | int    | Threads per warp                                                                          |
+| `max_threads_per_block`   | int    | Max threads per block                                                                     |
+| `max_threads_per_sm`      | int    | Max resident threads per SM                                                               |
+| `max_blocks_per_sm`       | int    | Max resident blocks per SM                                                                |
+| `regs_per_block`          | int    | 32-bit registers available per block                                                      |
+| `regs_per_sm`             | int    | 32-bit registers per SM                                                                   |
+| `smem_per_block`          | int    | Shared memory per block (default limit), bytes                                            |
+| `smem_per_block_optin`    | int    | Shared memory per block with opt-in, bytes                                                |
+| `smem_per_sm`             | int    | Shared memory per SM, bytes                                                               |
+| `reserved_smem_per_block` | int    | Shared memory reserved by CUDA per block, bytes                                           |
+| `l2_cache_size`           | int    | L2 cache size, bytes                                                                      |
+| `clock_rate_khz`          | int    | Peak SM clock, kHz                                                                        |
+| `mem_clock_rate_khz`      | int    | Peak memory clock, kHz                                                                    |
+| `mem_bus_width`           | int    | Global memory bus width, bits                                                             |
 
 ## Callstacks (stack traces)
 
@@ -717,6 +752,25 @@ the host process that owns the GPU context, not a thread running on the CPU.
 | `block`     | array of int | Block dimensions `[x, y, z]`         |
 | `corr_id`   | int          | Correlation ID (links to host API)   |
 
+Launch attributes (absent in data captured by older wprof versions):
+
+| Field                  | Type         | Description                                                                               |
+|------------------------|--------------|-------------------------------------------------------------------------------------------|
+| `regs_per_thread`      | int          | Registers per thread                                                                      |
+| `static_smem`          | int          | Static shared memory per block, bytes                                                     |
+| `dynamic_smem`         | int          | Dynamic shared memory per block, bytes                                                    |
+| `local_mem_per_thread` | int          | *(optional)* Local memory per thread, bytes; only when non-zero (usually register spills) |
+| `smem_carveout`        | int          | Per-SM shared memory carveout the kernel ran with, bytes (0: unknown)                     |
+| `graph_id`             | int          | *(optional)* CUDA graph ID; only for kernels launched from a CUDA graph                   |
+| `graph_node_id`        | int          | *(optional)* CUDA graph node ID; only for kernels launched from a CUDA graph              |
+| `channel_id`           | int          | Hardware channel (queue) the kernel was submitted to                                      |
+| `channel_type`         | string       | `"compute"`, `"async_memcpy"`, `"decomp"`, or `"unknown"`                                 |
+| `cluster`              | array of int | *(optional)* Thread block cluster dimensions `[x, y, z]`                                  |
+
+`graph_*`, `channel_*` and `cluster` need CUPTI from CUDA 12.0 or newer.
+With older CUPTI, `graph_*` and `cluster` are absent, `channel_id` is 0 and
+`channel_type` is `"unknown"`.
+
 ```json
 {
   "ts": 1.000250000,
@@ -729,7 +783,13 @@ the host process that owns the GPU context, not a thread running on the CPU.
   "stream_id": 7,
   "grid": [256, 1, 1],
   "block": [128, 1, 1],
-  "corr_id": 500
+  "corr_id": 500,
+  "regs_per_thread": 32,
+  "static_smem": 0,
+  "dynamic_smem": 0,
+  "smem_carveout": 32768,
+  "channel_id": 3,
+  "channel_type": "compute"
 }
 ```
 

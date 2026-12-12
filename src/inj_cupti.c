@@ -133,13 +133,128 @@ static u64 gpu_to_cpu_time_ns(u64 gpu_ts)
 	return gpu_ts + gpu_to_cpu_time_delta_ns;
 }
 
-static void print_cupti_version(void)
+static bool cupti_has_kernel9;
+static u32 cupti_version;
+
+/* ==================== CUDA device properties ==================== */
+
+static CUresult (*cu_driver_get_version)(int *version);
+static CUresult (*cu_device_get_count)(int *count);
+static CUresult (*cu_device_get)(CUdevice *dev, int ordinal);
+static CUresult (*cu_device_get_name)(char *name, int len, CUdevice dev);
+static CUresult (*cu_device_get_uuid)(u8 uuid[16], CUdevice dev);
+static CUresult (*cu_device_total_mem)(u64 *bytes, CUdevice dev);
+static CUresult (*cu_device_get_attribute)(int *val, CUdevice_attribute attr, CUdevice dev);
+
+static void cuda_resolve_driver_syms(void)
 {
-	uint32_t version;
-	if (cupti_get_version(&version) != CUPTI_SUCCESS)
+	void *h = dlopen("libcuda.so.1", RTLD_NOLOAD | RTLD_LAZY);
+	if (!h) {
+		vlog("libcuda.so.1 isn't loaded (%s), no CUDA device properties\n", dlerror());
+		return;
+	}
+
+	cu_driver_get_version = dlsym(h, "cuDriverGetVersion");
+	cu_device_get_count = dlsym(h, "cuDeviceGetCount");
+	cu_device_get = dlsym(h, "cuDeviceGet");
+	cu_device_get_name = dlsym(h, "cuDeviceGetName");
+	cu_device_get_uuid = dlsym(h, "cuDeviceGetUuid_v2") ?: dlsym(h, "cuDeviceGetUuid");
+	cu_device_total_mem = dlsym(h, "cuDeviceTotalMem_v2");
+	cu_device_get_attribute = dlsym(h, "cuDeviceGetAttribute");
+
+	dlclose(h);
+}
+
+static u32 cuda_dev_attr(CUdevice dev, CUdevice_attribute attr)
+{
+	int val;
+	return cu_device_get_attribute(&val, attr, dev) == 0 ? val : 0;
+}
+
+static u32 cuda_dev_cnt;
+static struct wcuda_device *cuda_devs;
+
+static void cuda_query_devices(void)
+{
+	int cnt = 0, ver = 0, err;
+
+	cuda_dev_cnt = 0;
+
+	if (!cu_driver_get_version || !cu_device_get_count || !cu_device_get || !cu_device_get_name ||
+	    !cu_device_get_uuid || !cu_device_total_mem || !cu_device_get_attribute)
+		return;
+
+	err = cu_device_get_count(&cnt);
+	if (err) {
+		vlog("cuDeviceGetCount() failed (%d), no CUDA device properties\n", err);
+		return;
+	}
+
+	cu_driver_get_version(&ver);
+
+	cuda_devs = realloc(cuda_devs, cnt * sizeof(*cuda_devs));
+	for (int i = 0; i < cnt; i++) {
+		struct wcuda_device *d = &cuda_devs[i];
+		char name[256] = "";
+		CUdevice dev;
+		int name_off;
+
+		if (cu_device_get(&dev, i) != 0)
+			break;
+
+		cu_device_get_name(name, sizeof(name), dev);
+		name_off = strset__add_str(cuda_respool_strs, name);
+
+		*d = (struct wcuda_device) {
+			.id = i,
+			.name_stroff = name_off < 0 ? 0 : name_off,
+			.driver_version = ver,
+			.cupti_version = cupti_version,
+			.compute_major = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
+			.compute_minor = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
+			.num_sms = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT),
+			.warp_size = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_WARP_SIZE),
+			.max_threads_per_block = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK),
+			.max_threads_per_sm = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
+			.max_blocks_per_sm = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
+			.regs_per_block = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK),
+			.regs_per_sm = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
+			.smem_per_block = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK),
+			.smem_per_block_optin = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN),
+			.smem_per_sm = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR),
+			.reserved_smem_per_block = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK),
+			.l2_cache_size = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE),
+			.clock_rate_khz = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_CLOCK_RATE),
+			.mem_clock_rate_khz = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE),
+			.mem_bus_width = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH),
+			.pci_domain = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID),
+			.pci_bus = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID),
+			.pci_device = cuda_dev_attr(dev, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID),
+		};
+		cu_device_total_mem(&d->total_mem, dev);
+		cu_device_get_uuid(d->uuid, dev);
+
+		cuda_dev_cnt++;
+	}
+
+	vlog("Recorded %u of %d CUDA device(s), driver version %d\n", cuda_dev_cnt, cnt, ver);
+}
+
+const struct wcuda_device *cuda_devices(u32 *cnt)
+{
+	*cnt = cuda_dev_cnt;
+	return cuda_devs;
+}
+
+static void detect_cupti_version(void)
+{
+	if (cupti_get_version(&cupti_version) != CUPTI_SUCCESS) {
 		elog("FAILED to get CUPTI version!");
-	else
-		log("CUPTI version:%u\n", version);
+		return;
+	}
+	log("CUPTI version:%u\n", cupti_version);
+
+	cupti_has_kernel9 = cupti_version >= CUPTI_API_VERSION_KERNEL9;
 }
 
 static void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_num_records)
@@ -186,6 +301,7 @@ static int handle_cupti_record(CUpti_Activity *rec)
 	case CUPTI_ACTIVITY_KIND_KERNEL:
 	case CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL: {
 		CUpti_ActivityKernel4 *r = (CUpti_ActivityKernel4 *)rec;
+		CUpti_ActivityKernel9 *r9 = cupti_has_kernel9 ? (CUpti_ActivityKernel9 *)rec : NULL;
 
 		u64 start_ts = gpu_to_cpu_time_ns(r->start);
 		u64 end_ts = gpu_to_cpu_time_ns(r->end);
@@ -210,8 +326,22 @@ static int handle_cupti_record(CUpti_Activity *rec)
 				.block_x = r->blockX,
 				.block_y = r->blockY,
 				.block_z = r->blockZ,
+				.static_smem = r->staticSharedMemory,
+				.dynamic_smem = r->dynamicSharedMemory,
+				.local_mem_per_thread = r->localMemoryPerThread,
+				.smem_carveout = r->sharedMemoryExecuted,
+				.regs_per_thread = r->registersPerThread,
 			},
 		};
+		if (r9) {
+			e.cuda_kernel.channel_type = r9->channelType;
+			e.cuda_kernel.channel_id = r9->channelID;
+			e.cuda_kernel.graph_id = r9->graphId;
+			e.cuda_kernel.graph_node_id = r9->graphNodeId;
+			e.cuda_kernel.cluster_x = r9->clusterX;
+			e.cuda_kernel.cluster_y = r9->clusterY;
+			e.cuda_kernel.cluster_z = r9->clusterZ;
+		}
 		return cuda_dump_event(&e);
 	}
 	case CUPTI_ACTIVITY_KIND_MEMCPY: {
@@ -563,7 +693,8 @@ int init_cupti_activities(void)
 		return -ESRCH;
 	}
 
-	print_cupti_version();
+	detect_cupti_version();
+	cuda_resolve_driver_syms();
 
 	vlog("CUPTI setup successfully initialized.\n");
 
@@ -669,6 +800,8 @@ int start_cupti_activities(void)
 		cupti_enable_subscription();
 
 	vlog("CUPTI activity subscription initialized successfully.\n");
+
+	cuda_query_devices();
 	
 	return 0;
 
@@ -833,7 +966,10 @@ void finalize_cupti_activities(void)
 	if (err) /* not much we can do about that, but report it loudly */
 		elog("!!! CUDA dump finalization returned error: %d\n", err);
 
-	if (live) {
+	if (live && inj_exiting) {
+		vlog("Process is exiting, tearing down CUPTI subscription right away...\n");
+		cupti_finalize_cb(false /* do_finalize: unsafe off the callback */);
+	} else if (live) {
 		if (pipe2(cupti_fini_pipe_fds, O_CLOEXEC) < 0)
 			elog("Failed to create pipe FDs: %d!\n", -errno);
 

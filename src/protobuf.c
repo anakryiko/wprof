@@ -247,6 +247,7 @@ static const char *pb_static_strs[] = {
 	[IID_CAT_CUDA_MEMSET] = "CUDA_MEMSET",
 	[IID_CAT_CUDA_SYNC] = "CUDA_SYNC",
 	[IID_CAT_CUDA_OVERHEAD] = "CUDA_OVERHEAD",
+	[IID_CAT_CUDA_DEVICE] = "CUDA_DEVICE",
 	[IID_CAT_SCX_DSQ] = "SCX_DSQ",
 	[IID_CAT_PYTRACE] = "PYTRACE",
 	[IID_CAT_PYTORCH] = "PYTORCH",
@@ -423,6 +424,18 @@ static const char *pb_static_strs[] = {
 	[IID_ANNK_CUDA_EVENT_ID] = "event_id",
 	[IID_ANNK_CUDA_MANGLED_NAME] = "mangled_name",
 	[IID_ANNK_CUDA_GPU_DELAY_US] = "gpu_delay_us",
+	[IID_ANNK_CUDA_REGS_PER_THREAD] = "regs_per_thread",
+	[IID_ANNK_CUDA_STATIC_SMEM] = "static_smem",
+	[IID_ANNK_CUDA_DYNAMIC_SMEM] = "dynamic_smem",
+	[IID_ANNK_CUDA_LOCAL_MEM] = "local_mem_per_thread",
+	[IID_ANNK_CUDA_SMEM_CARVEOUT] = "smem_carveout",
+	[IID_ANNK_CUDA_GRAPH_ID] = "graph_id",
+	[IID_ANNK_CUDA_GRAPH_NODE_ID] = "graph_node_id",
+	[IID_ANNK_CUDA_CHANNEL_ID] = "channel_id",
+	[IID_ANNK_CUDA_CHANNEL_TYPE] = "channel_type",
+	[IID_ANNK_CUDA_CLUSTER_X] = "cluster_x",
+	[IID_ANNK_CUDA_CLUSTER_Y] = "cluster_y",
+	[IID_ANNK_CUDA_CLUSTER_Z] = "cluster_z",
 	[IID_ANNK_PYTRACE_FILE] = "file",
 	[IID_ANNK_PYTRACE_LINENO] = "lineno",
 	[IID_ANNK_SAMPLE_PERIOD] = "sample_period",
@@ -785,7 +798,7 @@ static void emit_metadata(struct wpb_writer *writer, struct wprof_data_hdr *hdr)
 		struct wprof_extra_param *e = wevent_extra_param(hdr, i);
 
 		if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS ||
-		    e->kind == WEXTRA_STACK_CAPTURE)
+		    e->kind == WEXTRA_STACK_CAPTURE || e->kind == WEXTRA_CUDA_DEVICE)
 			continue;
 		attrs[attr_cnt] = (struct wpb_attr) {
 			.key = wpb_cstr(sfmt("extras[%02zu]", attr_cnt - extras_start + 1)),

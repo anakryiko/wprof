@@ -531,6 +531,50 @@ static struct cuda_corr_info *cuda_corr_pop(u32 pid, u32 corr_id)
 	return NULL;
 }
 
+/* WEXTRA_CUDA_DEVICE entries, in data order */
+static struct wcuda_device *cuda_devs;
+static int cuda_dev_cnt;
+
+static void load_cuda_devices(struct wprof_data_hdr *hdr)
+{
+	for (u64 i = 0; i < hdr->extra_cnt; i++) {
+		const struct wprof_extra_param *e = wevent_extra_param(hdr, i);
+
+		if (e->kind != WEXTRA_CUDA_DEVICE)
+			continue;
+
+		cuda_devs = realloc(cuda_devs, (cuda_dev_cnt + 1) * sizeof(*cuda_devs));
+		cuda_devs[cuda_dev_cnt++] = wevent_cuda_device(hdr, e->bloboff);
+	}
+}
+
+/* NULL if the process had no device info for it */
+static const struct wcuda_device *cuda_dev_find(u32 pid, u32 dev_id)
+{
+	for (int i = 0; i < cuda_dev_cnt; i++) {
+		const struct wcuda_device *d = &cuda_devs[i];
+
+		if (d->pid == pid && d->id == dev_id)
+			return d->name_stroff ? d : NULL;
+	}
+	return NULL;
+}
+
+const char *cuda_pci_bus_id_str(const struct wcuda_device *d)
+{
+	return sfmt("%08X:%02X:%02X.0", d->pci_domain, d->pci_bus, d->pci_device);
+}
+
+static const char *cuda_channel_type_str(u8 channel_type)
+{
+	switch (channel_type) {
+	case WCUDA_CHANNEL_COMPUTE: return "compute";
+	case WCUDA_CHANNEL_ASYNC_MEMCPY: return "async_memcpy";
+	case WCUDA_CHANNEL_DECOMP: return "decomp";
+	default: return "unknown";
+	}
+}
+
 int init_emit(struct worker_state *w)
 {
 	tasks = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
@@ -4049,7 +4093,43 @@ static u64 ensure_cuda_proc_track(int pid, const char *proc_name)
 	return s->track_id;
 }
 
-static u64 ensure_cuda_proc_gpu_track(int pid, u32 gpu_id)
+static void emit_cuda_device_props(struct wprof_data_hdr *hdr, u64 track_uuid, int pid, u32 gpu_id)
+{
+	const struct wcuda_device *d = cuda_dev_find(pid, gpu_id);
+	const char *name;
+
+	if (!d)
+		return;
+	name = wevent_str(hdr, d->name_stroff);
+
+	emit_instant(track_uuid, env.sess_start_ts, sfmt("%s (PID %d)", name, pid), IID_CAT_CUDA_DEVICE) {
+		emit_kv_int(IID_ANNK_CUDA_DEVICE_ID, d->id);
+		emit_kv_str("name", name);
+		emit_kv_str("uuid", uuid_str(d->uuid));
+		emit_kv_str("pci_bus_id", cuda_pci_bus_id_str(d));
+		emit_kv_fmt(__pb_str("compute_capability"), "%u.%u", d->compute_major, d->compute_minor);
+		emit_kv_int("total_mem", d->total_mem);
+		emit_kv_int("num_sms", d->num_sms);
+		emit_kv_int("warp_size", d->warp_size);
+		emit_kv_int("max_threads_per_block", d->max_threads_per_block);
+		emit_kv_int("max_threads_per_sm", d->max_threads_per_sm);
+		emit_kv_int("max_blocks_per_sm", d->max_blocks_per_sm);
+		emit_kv_int("regs_per_block", d->regs_per_block);
+		emit_kv_int("regs_per_sm", d->regs_per_sm);
+		emit_kv_int("smem_per_block", d->smem_per_block);
+		emit_kv_int("smem_per_block_optin", d->smem_per_block_optin);
+		emit_kv_int("smem_per_sm", d->smem_per_sm);
+		emit_kv_int("reserved_smem_per_block", d->reserved_smem_per_block);
+		emit_kv_int("l2_cache_size", d->l2_cache_size);
+		emit_kv_int("clock_rate_khz", d->clock_rate_khz);
+		emit_kv_int("mem_clock_rate_khz", d->mem_clock_rate_khz);
+		emit_kv_int("mem_bus_width", d->mem_bus_width);
+		emit_kv_int("driver_version", d->driver_version);
+		emit_kv_int("cupti_version", d->cupti_version);
+	}
+}
+
+static u64 ensure_cuda_proc_gpu_track(struct wprof_data_hdr *hdr, int pid, u32 gpu_id)
 {
 	struct track_state *s = track_state_get_or_add(DTK_CUDA_PROC_GPU, pid, gpu_id);
 
@@ -4057,6 +4137,7 @@ static u64 ensure_cuda_proc_gpu_track(int pid, u32 gpu_id)
 		emit_track_descr(s->track_id, TRACK_UUID_CUDA,
 				 sfmt("GPU #%u", gpu_id), gpu_id + 1);
 		s->exists = true;
+		emit_cuda_device_props(hdr, s->track_id, pid, gpu_id);
 	}
 	return s->track_id;
 }
@@ -4203,7 +4284,7 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 	struct wprof_data_hdr *hdr = w->dump_hdr;
 	struct wprof_task task = wevent_resolve_task(hdr, e->task_id);
 
-	ensure_cuda_proc_gpu_track(task.pid, cu->device_id);
+	ensure_cuda_proc_gpu_track(hdr, task.pid, cu->device_id);
 	u64 track_uuid = ensure_cuda_proc_stream_track(task.pid, cu->device_id, cu->stream_id, task.pcomm);
 
 	const char *cuda_kern_name = wevent_str(hdr, cu->name_stroff);
@@ -4235,6 +4316,26 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 		emit_kv_int(IID_ANNK_CUDA_GRID_X, cu->grid_x);
 		emit_kv_int(IID_ANNK_CUDA_GRID_Y, cu->grid_y);
 		emit_kv_int(IID_ANNK_CUDA_GRID_Z, cu->grid_z);
+
+		if (e->sz >= offsetofend(struct wevent, cuda_kernel.cluster_z)) {
+			emit_kv_int(IID_ANNK_CUDA_REGS_PER_THREAD, cu->regs_per_thread);
+			emit_kv_int(IID_ANNK_CUDA_STATIC_SMEM, cu->static_smem);
+			emit_kv_int(IID_ANNK_CUDA_DYNAMIC_SMEM, cu->dynamic_smem);
+			if (cu->local_mem_per_thread)
+				emit_kv_int(IID_ANNK_CUDA_LOCAL_MEM, cu->local_mem_per_thread);
+			emit_kv_int(IID_ANNK_CUDA_SMEM_CARVEOUT, cu->smem_carveout);
+			if (cu->graph_id) {
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_ID, cu->graph_id);
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_NODE_ID, cu->graph_node_id);
+			}
+			emit_kv_int(IID_ANNK_CUDA_CHANNEL_ID, cu->channel_id);
+			emit_kv_str(IID_ANNK_CUDA_CHANNEL_TYPE, cuda_channel_type_str(cu->channel_type));
+			if (cu->cluster_x) {
+				emit_kv_int(IID_ANNK_CUDA_CLUSTER_X, cu->cluster_x);
+				emit_kv_int(IID_ANNK_CUDA_CLUSTER_Y, cu->cluster_y);
+				emit_kv_int(IID_ANNK_CUDA_CLUSTER_Z, cu->cluster_z);
+			}
+		}
 
 		emit_flow_id2(FLOW_CUDA, task.pid, cu->corr_id);
 	}
@@ -4270,6 +4371,28 @@ static void emit_cuda_kernel_json(struct worker_state *w, const struct wevent *e
 	json_arr_int(j, cu->block_z);
 	json_arr_end(j);
 	json_kv_int(j, "corr_id", cu->corr_id);
+
+	if (e->sz >= offsetofend(struct wevent, cuda_kernel.cluster_z)) {
+		json_kv_int(j, "regs_per_thread", cu->regs_per_thread);
+		json_kv_int(j, "static_smem", cu->static_smem);
+		json_kv_int(j, "dynamic_smem", cu->dynamic_smem);
+		if (cu->local_mem_per_thread)
+			json_kv_int(j, "local_mem_per_thread", cu->local_mem_per_thread);
+		json_kv_int(j, "smem_carveout", cu->smem_carveout);
+		if (cu->graph_id) {
+			json_kv_uint(j, "graph_id", cu->graph_id);
+			json_kv_uint(j, "graph_node_id", cu->graph_node_id);
+		}
+		json_kv_uint(j, "channel_id", cu->channel_id);
+		json_kv_str(j, "channel_type", cuda_channel_type_str(cu->channel_type));
+		if (cu->cluster_x) {
+			json_subarr_start(j, "cluster");
+			json_arr_int(j, cu->cluster_x);
+			json_arr_int(j, cu->cluster_y);
+			json_arr_int(j, cu->cluster_z);
+			json_arr_end(j);
+		}
+	}
 	json_obj_end(j);
 }
 
@@ -4299,7 +4422,7 @@ static void emit_cuda_memcpy(struct worker_state *w, const struct wevent *e)
 	struct wprof_data_hdr *hdr = w->dump_hdr;
 	struct wprof_task task = wevent_resolve_task(hdr, e->task_id);
 
-	ensure_cuda_proc_gpu_track(task.pid, cu->device_id);
+	ensure_cuda_proc_gpu_track(hdr, task.pid, cu->device_id);
 	u64 track_uuid = ensure_cuda_proc_stream_track(task.pid, cu->device_id, cu->stream_id, task.pcomm);
 
 	pb_iid name_iid, kind_iid;
@@ -4393,7 +4516,7 @@ static void emit_cuda_memset(struct worker_state *w, const struct wevent *e)
 	struct wprof_data_hdr *hdr = w->dump_hdr;
 	struct wprof_task task = wevent_resolve_task(hdr, e->task_id);
 
-	ensure_cuda_proc_gpu_track(task.pid, cu->device_id);
+	ensure_cuda_proc_gpu_track(hdr, task.pid, cu->device_id);
 	u64 track_uuid = ensure_cuda_proc_stream_track(task.pid, cu->device_id, cu->stream_id, task.pcomm);
 
 	pb_iid name_iid, kind_iid;
@@ -5757,6 +5880,58 @@ static handle_event_fn emit_fns[] = {
 	[EV_UTRACE_EXIT] = process_utrace,
 };
 
+/* "cuda_devices": one entry per GPU used by a traced process */
+static void emit_cuda_devices_json(struct wprof_data_hdr *hdr)
+{
+	struct json_state *j = &js;
+
+	if (cuda_dev_cnt == 0)
+		return;
+
+	json_subarr_start(j, "cuda_devices");
+	for (int i = 0; i < cuda_dev_cnt; i++) {
+		const struct wcuda_device *d = &cuda_devs[i];
+		const char *pcomm = wevent_str(hdr, d->pcomm_stroff);
+		struct wprof_task task = { .tid = d->pid, .pid = d->pid, .comm = pcomm, .pcomm = pcomm };
+
+		if (!should_trace_task(&task))
+			continue;
+
+		json_arr_elem(j);
+		json_obj_start(j);
+		json_kv_int(j, "pid", d->pid);
+		json_kv_str(j, "pcomm", pcomm);
+		json_kv_int(j, "id", d->id);
+		if (d->name_stroff) {
+			json_kv_str(j, "name", wevent_str(hdr, d->name_stroff));
+			json_kv_str(j, "uuid", uuid_str(d->uuid));
+			json_kv_str(j, "pci_bus_id", cuda_pci_bus_id_str(d));
+			json_kv_int(j, "driver_version", d->driver_version);
+			json_kv_int(j, "cupti_version", d->cupti_version);
+			json_kv_int(j, "compute_major", d->compute_major);
+			json_kv_int(j, "compute_minor", d->compute_minor);
+			json_kv_uint(j, "total_mem", d->total_mem);
+			json_kv_int(j, "num_sms", d->num_sms);
+			json_kv_int(j, "warp_size", d->warp_size);
+			json_kv_int(j, "max_threads_per_block", d->max_threads_per_block);
+			json_kv_int(j, "max_threads_per_sm", d->max_threads_per_sm);
+			json_kv_int(j, "max_blocks_per_sm", d->max_blocks_per_sm);
+			json_kv_int(j, "regs_per_block", d->regs_per_block);
+			json_kv_int(j, "regs_per_sm", d->regs_per_sm);
+			json_kv_int(j, "smem_per_block", d->smem_per_block);
+			json_kv_int(j, "smem_per_block_optin", d->smem_per_block_optin);
+			json_kv_int(j, "smem_per_sm", d->smem_per_sm);
+			json_kv_int(j, "reserved_smem_per_block", d->reserved_smem_per_block);
+			json_kv_int(j, "l2_cache_size", d->l2_cache_size);
+			json_kv_int(j, "clock_rate_khz", d->clock_rate_khz);
+			json_kv_int(j, "mem_clock_rate_khz", d->mem_clock_rate_khz);
+			json_kv_int(j, "mem_bus_width", d->mem_bus_width);
+		}
+		json_obj_end(j);
+	}
+	json_arr_end(j);
+}
+
 static void emit_header_json(struct worker_state *w)
 {
 	struct json_state *j = &js;
@@ -5808,7 +5983,8 @@ static void emit_header_json(struct worker_state *w)
 		for (u64 i = 0; i < hdr->extra_cnt; i++) {
 			if (wevent_extra_param(hdr, i)->kind == WEXTRA_METADATA)
 				metadata_cnt++;
-			else if (wevent_extra_param(hdr, i)->kind != WEXTRA_STATS)
+			else if (wevent_extra_param(hdr, i)->kind != WEXTRA_STATS &&
+				 wevent_extra_param(hdr, i)->kind != WEXTRA_CUDA_DEVICE)
 				extras_cnt++;
 		}
 		if (metadata_cnt) {
@@ -5827,13 +6003,16 @@ static void emit_header_json(struct worker_state *w)
 			json_subarr_start(j, "extras");
 			for (u64 i = 0; i < hdr->extra_cnt; i++) {
 				struct wprof_extra_param *e = wevent_extra_param(hdr, i);
-				if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS)
+				if (e->kind == WEXTRA_METADATA || e->kind == WEXTRA_STATS ||
+				    e->kind == WEXTRA_CUDA_DEVICE)
 					continue;
 				json_arr_str(j, extra_param_str(hdr, e));
 			}
 			json_arr_end(j);
 		}
 	}
+
+	emit_cuda_devices_json(hdr);
 
 	json_obj_end(j);
 }
@@ -5885,6 +6064,8 @@ int emit_trace(struct worker_state *w)
 	int err;
 
 	wprintf("Generating trace...\n");
+
+	load_cuda_devices(w->dump_hdr);
 
 	js = (struct json_state)JSON_STATE_INIT(env.json_path ? w->trace : NULL);
 

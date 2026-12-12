@@ -75,6 +75,7 @@ int persist_state_init(struct persist_state *ps, int pmu_cnt)
 	ps->thread_states = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
 	ps->rf_tasks = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
 	ps->rf_fwds = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
+	ps->cuda_gpus = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
 
 	return 0;
 }
@@ -109,6 +110,11 @@ void persist_state_free(struct persist_state *ps)
 	hashmap__free(ps->rf_tasks);
 	hashmap__free(ps->rf_fwds);
 	free(ps->rf_link_offs);
+	if (ps->cuda_gpus) {
+		hashmap__for_each_entry(ps->cuda_gpus, entry, bkt)
+			free(entry->pvalue);
+		hashmap__free(ps->cuda_gpus);
+	}
 }
 
 int persist_stroff(struct persist_state *ps, const char *str)
@@ -663,8 +669,31 @@ static void fill_cuda_wevent_hdr(struct wevent *dst, const struct wcuda_event *e
 	dst->ts = e->ts;
 }
 
+static void persist_cuda_gpu(struct persist_state *ps, int host_pid, const char *proc_name,
+			     const struct wcuda_data_hdr *cuda_hdr, const char *cuda_strs, u32 dev_id)
+{
+	const struct wcuda_device *devs = (const void *)cuda_hdr + cuda_hdr->hdr_sz;
+	long key = ((u64)host_pid << 32) | dev_id;
+	struct wcuda_device *d;
+
+	if (hashmap__find(ps->cuda_gpus, key, NULL))
+		return;
+
+	d = calloc(1, sizeof(*d));
+	if (dev_id < cuda_hdr->dev_cnt) {
+		*d = devs[dev_id];
+		d->name_stroff = persist_stroff(ps, cuda_strs + d->name_stroff);
+	}
+	d->sz = sizeof(*d);
+	d->pid = host_pid;
+	d->id = dev_id;
+	d->pcomm_stroff = persist_stroff(ps, proc_name);
+	hashmap__add(ps->cuda_gpus, key, d);
+}
+
 int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, struct wevent *dst,
-		       int host_pid, const char *proc_name, const char *cuda_strs)
+		       int host_pid, const char *proc_name,
+		       const struct wcuda_data_hdr *cuda_hdr, const char *cuda_strs)
 {
 	struct tid_cache_value *ti;
 
@@ -716,6 +745,19 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_kernel.block_x = e->cuda_kernel.block_x;
 		dst->cuda_kernel.block_y = e->cuda_kernel.block_y;
 		dst->cuda_kernel.block_z = e->cuda_kernel.block_z;
+		dst->cuda_kernel.static_smem = e->cuda_kernel.static_smem;
+		dst->cuda_kernel.dynamic_smem = e->cuda_kernel.dynamic_smem;
+		dst->cuda_kernel.local_mem_per_thread = e->cuda_kernel.local_mem_per_thread;
+		dst->cuda_kernel.smem_carveout = e->cuda_kernel.smem_carveout;
+		dst->cuda_kernel.regs_per_thread = e->cuda_kernel.regs_per_thread;
+		dst->cuda_kernel.channel_type = e->cuda_kernel.channel_type;
+		dst->cuda_kernel.channel_id = e->cuda_kernel.channel_id;
+		dst->cuda_kernel.graph_id = e->cuda_kernel.graph_id;
+		dst->cuda_kernel.graph_node_id = e->cuda_kernel.graph_node_id;
+		dst->cuda_kernel.cluster_x = e->cuda_kernel.cluster_x;
+		dst->cuda_kernel.cluster_y = e->cuda_kernel.cluster_y;
+		dst->cuda_kernel.cluster_z = e->cuda_kernel.cluster_z;
+		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_kernel.device_id);
 		break;
 
 	case WCK_CUDA_MEMCPY:
@@ -733,6 +775,9 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_memcpy.copy_kind = e->cuda_memcpy.copy_kind;
 		dst->cuda_memcpy.src_kind = e->cuda_memcpy.src_kind;
 		dst->cuda_memcpy.dst_kind = e->cuda_memcpy.dst_kind;
+		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memcpy.device_id);
+		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memcpy.src_device_id);
+		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memcpy.dst_device_id);
 		break;
 
 	case WCK_CUDA_MEMSET:
@@ -747,6 +792,7 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_memset.stream_id = e->cuda_memset.stream_id;
 		dst->cuda_memset.value = e->cuda_memset.value;
 		dst->cuda_memset.mem_kind = e->cuda_memset.mem_kind;
+		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memset.device_id);
 		break;
 
 	case WCK_CUDA_SYNC:
