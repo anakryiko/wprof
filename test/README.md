@@ -385,7 +385,21 @@ network mirror:
 
 ### Current GitHub workflow
 
-The `tests` workflow runs on pull requests and pushes to `master`.
+The `tests` workflow runs on pull requests, pushes to `master`, and
+every Monday at 00:30 UTC. The `linus-master` bundle uses the latest
+merge on the `torvalds/linux` master as of Monday 00:00 UTC.
+This merge's SHA is used for testing against `torvalds/linux` the
+whole week.
+
+To reproduce the upstream job, export `LINUS_REVISION` with the SHA from
+the run summary, then build and run the bundle.
+
+```sh
+export LINUS_REVISION=<...search run summary for the revision...>
+./test/ci/with-ci-env.sh make -C test kernel-linus-master
+./test/ci/with-ci-env.sh python3 -B test/tests.py --kernel-bundle linus-master --no-hugetlb --vms 2
+```
+
 The workflow is designed to:
 - Execute the tests for each registered kernel bundle.
 - Cache CI environment image.

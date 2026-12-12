@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [master]
+  schedule:
+    - cron: '30 0 * * 1'
 
 permissions:
   contents: read
@@ -21,10 +23,31 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tags: ${{ steps.inputs.outputs.tags }}
+      linus-revision: ${{ steps.inputs.outputs.linus-revision }}
       base: ${{ steps.inputs.outputs.base }}
       image-key: ${{ steps.inputs.outputs.image-key }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Get this week's Monday
+        id: week
+        run: |
+          monday=$(date -u -d 'last Sunday + 1 day' +%F)
+          echo "monday=$monday" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the weekly Linus revision
+        id: pin
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/linus-revision
+          key: linus-merge-${{ steps.week.outputs.monday }}
+
+      - name: Find the weekly Linus revision
+        if: steps.pin.outputs.cache-hit != 'true'
+        env:
+          MONDAY: ${{ steps.week.outputs.monday }}
+        run: |
+          ./test/ci/find-first-monday-merge.sh https://github.com/torvalds/linux.git "$MONDAY" > "$RUNNER_TEMP/linus-revision"
 
       - name: Resolve tools image and list kernel tags
         id: inputs
@@ -37,12 +60,16 @@ jobs:
           fi
           base=$(sed -n 's/^ARG BASE_IMAGE=//p' test/ci/Dockerfile)
           digest=$(skopeo inspect --raw "docker://$base" | sha256sum | cut -d' ' -f1)
-          tags=$(make -s --no-print-directory -C test list-kernel-tags | jq -Rn -c '[inputs]')
+          revision=$(cat "$RUNNER_TEMP/linus-revision")
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          tags=$(make -s --no-print-directory -C test list-kernel-tags LINUS_REVISION="$revision" | jq -Rn -c '[inputs]')
           {
               echo "base=$base@sha256:$digest"
               echo "image-key=wprof-tools-v1-$RUNNER_ARCH-$digest-$BUILD_HASH"
               echo "tags=$tags"
+              echo "linus-revision=$revision"
           } >> "$GITHUB_OUTPUT"
+          echo "linus-master: https://github.com/torvalds/linux/commit/$revision" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Look up tools image
         id: image
@@ -78,6 +105,7 @@ jobs:
         tag: ${{ fromJSON(needs.prepare.outputs.tags) }}
     env:
       KERNEL_TAG: ${{ matrix.tag }}
+      LINUS_REVISION: ${{ needs.prepare.outputs.linus-revision }}
     steps:
       - uses: actions/checkout@v7
         with:

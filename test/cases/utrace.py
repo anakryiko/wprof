@@ -3,7 +3,6 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 from unittest.mock import ANY
 import ctypes
-import mmap
 import os
 import re
 import subprocess
@@ -927,7 +926,6 @@ def expand_wildcard_args_cnt(sh: Sh) -> None:
             while True:
                 zero.read(17)
                 os.getpid()
-                mmap.mmap(-1, mmap.PAGESIZE).close()
                 time.sleep(0.01)
 
     reader = sh.fork(workload)
@@ -942,7 +940,7 @@ def expand_wildcard_args_cnt(sh: Sh) -> None:
         -U 'k:read_zero                        (arg:*) | name:k |'
         -U 'kret:read_zero                     (arg:*) | name:kret |'
         -U 'k:__x64_sys_getpid                 (arg:*) | name:sys_getpid |'
-        -U 'k:do_mmap                          (arg:*) | name:do_mmap |'
+        -U 'k:do_futex                         (arg:*) | name:do_futex |'
         -U 'usdt:test:ints       (path:$binary, arg:*) | name:usdt |'
         -U 'u:usleep              (pid:$worker, arg:*) | name:u |'
         -U 'uret:usleep           (pid:$worker, arg:*) | name:uret |'
@@ -962,8 +960,8 @@ def expand_wildcard_args_cnt(sh: Sh) -> None:
         # __x64_sys_getpid is defined in assembly and does not have BTF definition,
         # hence all x86 6 argument registers are captured for it.
         "sys_getpid": ("arg0", "arg1", "arg2", "arg3", "arg4", "arg5"),
-        # do_mmap has nine parameters, wprof captures only first 6 on x86.
-        "do_mmap":    ("file", "addr", "len", "prot", "flags", "vm_flags"),
+        # do_futex has seven parameters. Only the first six are passed in registers on x86-64.
+        "do_futex":   ("uaddr", "op", "val", "timeout", "uaddr2", "val2"),
         # operand count from the USDT note
         "usdt":       ("arg0", "arg1"),
         # six x86-64 argument registers
