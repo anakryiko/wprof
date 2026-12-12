@@ -15,11 +15,21 @@ binaries:
 	$(MAKE) -C ../src -j wprof
 	$(MAKE) -C workloads
 
-KERNEL_TAGS := v6.16
+KERNEL_TAGS := v6.16 v7.1 v7.4-rc6
 kernel-v6.16: revision := 038d61fd642278bab63ee8ef722c50d10ab01e8f
 kernel-v6.16: configs := $(COMMON_CONFIGS) kernel/v6.16/autofdo.config
 kernel-v6.16: profile := kernel/v6.16/vfs_write.prof
 kernel-v6.16: features := vfs-write-inlined
+
+kernel-v7.1: revision := 8cd9520d35a6c38db6567e97dd93b1f11f185dc6
+kernel-v7.1: configs := $(COMMON_CONFIGS) kernel/v6.16/autofdo.config
+kernel-v7.1: profile := kernel/v6.16/vfs_write.prof
+kernel-v7.1: features := vfs-write-inlined
+
+kernel-v7.4-rc6: revision := 292ac9b693fa0ccb541abb54c60a8507507ce364
+kernel-v7.4-rc6: configs := $(COMMON_CONFIGS) kernel/v6.16/autofdo.config
+kernel-v7.4-rc6: profile := kernel/v6.16/vfs_write.prof
+kernel-v7.4-rc6: features := vfs-write-inlined
 
 ifdef LINUS_REVISION
 KERNEL_TAGS += linus-master
