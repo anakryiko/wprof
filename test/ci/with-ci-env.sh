@@ -50,5 +50,5 @@ passwd_entry="\$USERNAME:*:\$UID:\$GID:\$NAME:$cache/home:/bin/sh"
 exec podman run "${tty_args[@]}" --rm --init --pull=never --network=host --pids-limit=-1 \
     --userns=keep-id --passwd-entry "$passwd_entry" --group-add=keep-groups "${mounts[@]}" \
     --env "HOME=$cache/home" --env "CARGO_HOME=$cache/cargo" \
-    --env "XDG_CACHE_HOME=$cache_home" --env "WPROF_IMAGE_ID=$image_id" \
+    --env "XDG_CACHE_HOME=$cache_home" --env "WPROF_IMAGE_ID=$image_id" --env LINUS_REVISION \
     --workdir "$PWD" "$image" "$@"
