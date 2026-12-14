@@ -766,10 +766,11 @@ Launch attributes (absent in data captured by older wprof versions):
 | `channel_id`           | int          | Hardware channel (queue) the kernel was submitted to                                      |
 | `channel_type`         | string       | `"compute"`, `"async_memcpy"`, `"decomp"`, or `"unknown"`                                 |
 | `cluster`              | array of int | *(optional)* Thread block cluster dimensions `[x, y, z]`                                  |
+| `priority`             | int          | *(optional)* Launch priority; only when non-zero (0 is the default and lowest priority)   |
 
 `graph_*`, `channel_*` and `cluster` need CUPTI from CUDA 12.0 or newer.
 With older CUPTI, `graph_*` and `cluster` are absent, `channel_id` is 0 and
-`channel_type` is `"unknown"`.
+`channel_type` is `"unknown"`. `priority` needs CUPTI from CUDA 13.1 or newer.
 
 With `-f py-torch-comms`, kernels launched by a collective also get its `comms`
 object (see `pytorch_entry`), so a collective's kernels can be matched up across

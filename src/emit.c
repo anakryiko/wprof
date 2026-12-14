@@ -4532,6 +4532,8 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 				emit_kv_int(IID_ANNK_CUDA_CLUSTER_Z, cu->cluster_z);
 			}
 		}
+		if (e->sz >= offsetofend(struct wevent, cuda_kernel.priority) && cu->priority)
+			emit_kv_int(IID_ANNK_CUDA_PRIORITY, cu->priority);
 		if (comms_op)
 			emit_pytorch_comms(hdr, comms_op);
 
@@ -4592,6 +4594,8 @@ static void emit_cuda_kernel_json(struct worker_state *w, const struct wevent *e
 			json_arr_end(j);
 		}
 	}
+	if (e->sz >= offsetofend(struct wevent, cuda_kernel.priority) && cu->priority)
+		json_kv_int(j, "priority", cu->priority);
 	comms_op = cuda_corr_comms_op(task.pid, cu->corr_id);
 	if (comms_op)
 		emit_pytorch_comms_json(j, w->dump_hdr, comms_op);

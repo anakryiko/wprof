@@ -137,6 +137,7 @@ static u64 gpu_to_cpu_time_ns(u64 gpu_ts)
 }
 
 static bool cupti_has_kernel9;
+static bool cupti_has_kernel11;
 static bool cupti_has_memcpy5;
 static u32 cupti_version;
 
@@ -266,6 +267,7 @@ static void detect_cupti_version(void)
 	log("CUPTI version:%u\n", cupti_version);
 
 	cupti_has_kernel9 = cupti_version >= CUPTI_API_VERSION_KERNEL9;
+	cupti_has_kernel11 = cupti_version >= CUPTI_API_VERSION_KERNEL11;
 	cupti_has_memcpy5 = cupti_version >= CUPTI_API_VERSION_MEMCPY5;
 }
 
@@ -365,6 +367,7 @@ static int handle_cupti_record(CUpti_Activity *rec)
 	case CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL: {
 		CUpti_ActivityKernel4 *r = (CUpti_ActivityKernel4 *)rec;
 		CUpti_ActivityKernel9 *r9 = cupti_has_kernel9 ? (CUpti_ActivityKernel9 *)rec : NULL;
+		CUpti_ActivityKernel11 *r11 = cupti_has_kernel11 ? (CUpti_ActivityKernel11 *)rec : NULL;
 
 		u64 start_ts = gpu_to_cpu_time_ns(r->start);
 		u64 end_ts = gpu_to_cpu_time_ns(r->end);
@@ -405,6 +408,8 @@ static int handle_cupti_record(CUpti_Activity *rec)
 			e.cuda_kernel.cluster_y = r9->clusterY;
 			e.cuda_kernel.cluster_z = r9->clusterZ;
 		}
+		if (r11)
+			e.cuda_kernel.priority = r11->priority;
 		return cuda_dump_event(&e);
 	}
 	case CUPTI_ACTIVITY_KIND_MEMCPY: {

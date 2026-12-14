@@ -420,6 +420,7 @@ static const char *pb_annk_strs[] = {
 	[IID_ANNK_CUDA_CLUSTER_X] = "cluster_x",
 	[IID_ANNK_CUDA_CLUSTER_Y] = "cluster_y",
 	[IID_ANNK_CUDA_CLUSTER_Z] = "cluster_z",
+	[IID_ANNK_CUDA_PRIORITY] = "priority",
 	[IID_ANNK_PYTRACE_FILE] = "file",
 	[IID_ANNK_PYTRACE_LINENO] = "lineno",
 	[IID_ANNK_INPUTS] = "inputs",

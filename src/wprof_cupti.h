@@ -212,9 +212,22 @@ typedef struct CUPTI_PACKED_ALIGNMENT {
 	uint32_t maxActiveClusters;
 } CUpti_ActivityKernel9;
 
+/* CUDA 13.1; from CUDA 13.0 on, CUPTI API versions are formatted as xxyyzz */
+#define CUPTI_API_VERSION_KERNEL11 130100
+
+typedef struct CUPTI_PACKED_ALIGNMENT {
+	CUpti_ActivityKernel9 k9;
+
+	uint8_t isDeviceLaunched;
+	uint8_t padding3[7];
+	int32_t priority;
+	uint32_t padding4;
+} CUpti_ActivityKernel11;
+
 _Static_assert(sizeof(CUpti_ActivityKernel4) == 144, "CUpti_ActivityKernel4 layout");
 _Static_assert(offsetof(CUpti_ActivityKernel9, graphId) == 156, "CUpti_ActivityKernel9 layout");
 _Static_assert(sizeof(CUpti_ActivityKernel9) == 208, "CUpti_ActivityKernel9 layout");
+_Static_assert(offsetof(CUpti_ActivityKernel11, priority) == 216, "CUpti_ActivityKernel11 layout");
 
 typedef struct CUPTI_PACKED_ALIGNMENT {
 	CUpti_ActivityKind kind;
