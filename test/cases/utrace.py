@@ -40,7 +40,7 @@ def read_dev_zero():
 @test
 def kprobe_events(sh: Sh) -> None:
     reader = sh.fork(read_dev_zero)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """
         -d 1s -p $pid
         -U 'k:__x64_sys_read | name:kprobe_entry |'
@@ -78,7 +78,7 @@ def kprobe_events(sh: Sh) -> None:
 @test
 def kprobe_stacks(sh: Sh) -> None:
     reader = sh.fork(read_dev_zero)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """
         -d 1s --stacks=utrace -p $pid
         -U 'k:__x64_sys_read(stack) | name:kprobe_entry |'
@@ -107,7 +107,7 @@ def kprobe_stacks(sh: Sh) -> None:
 
 
 def check_read_probe(sh: Sh, reader: BaseProcess, selector: str, *, no_dwarf: bool = False) -> None:
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 1s -p $pid -U $selector", pid=reader.pid, selector=selector, no_dwarf=no_dwarf,
     )
     events = artifacts.json.select(lambda e: e.task.pid == reader.pid, name="__x64_sys_read")
@@ -124,7 +124,8 @@ def kprobe_file_selector(sh: Sh) -> None:
 
 
 def check_error(sh: Sh, options: str, error: str, *, no_dwarf: bool = False, **substitutions: object) -> None:
-    proc, artifacts = sh.wprof_capture_json(f"-d 10ms {options}", check=False, no_dwarf=no_dwarf, **substitutions)
+    proc, artifacts = sh._wprof_wait(f"-D $data -J $json -d 10ms {options}", timeout=60, check=False,
+                                     no_dwarf=no_dwarf, **substitutions)
     assert proc.returncode > 0, f"{proc.args} exited with status {proc.returncode}"
     assert error in artifacts.stderr, f"{proc.args}: expected {error!r}\n{artifacts.stderr}"
 
@@ -203,7 +204,7 @@ def kprobe_offsets(sh: Sh) -> None:
     writer = sh.fork(write_loop, os.write, b"x")
     empty_pwriter = sh.fork(write_loop, os.pwrite, b"", 0)
     pwriter = sh.fork(write_loop, os.pwrite, b"x", 0)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $writer -p $empty_pwriter -p $pwriter
            -U 'k:vfs_write | name:entry |'
            -U 'k:vfs_write+$offset | name:notify |'
@@ -266,7 +267,7 @@ def basic_module_selector(sh: Sh) -> None:
     # read(2) -> vfs_read -> seq_read_iter -> sysfs_kf_seq_show
     #   -> drv_attr_show -> max_sg_segs_show (drivers/scsi/st.c)
     reader = sh.fork(read_sysfs_file_workload, "/sys/bus/scsi/drivers/st/max_sg_segs")
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $pid
            -U 'k:max_sg_segs_show | name:no_selector |'
            -U 'k:st:max_sg_segs_show | name:with_selector |'
@@ -307,7 +308,7 @@ def trigger_version_show_workload(sh: Sh) -> tuple[BaseProcess, BaseProcess]:
 @test
 def kernel_module_name_collision(sh: Sh) -> None:
     kernel_reader, module_reader = trigger_version_show_workload(sh)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $kernel_pid -p $module_pid
            -U 'k:vmlinux:version_show | name:vmlinux |'
            -U 'k:st:version_show | name:st |'""",
@@ -327,7 +328,7 @@ def kernel_module_name_collision(sh: Sh) -> None:
 @test
 def kernel_module_file_selectors(sh: Sh) -> None:
     kernel_reader, module_reader = trigger_version_show_workload(sh)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $kernel_pid -p $module_pid
            -U 'k:version_show@arch/x86/kernel/ksysfs.c | name:path |'
            -U 'k:version_show@ksysfs.c | name:basename |'
@@ -403,7 +404,7 @@ def kprobe_inlined_and_standalone_events(sh: Sh) -> None:
     pwriter = sh.fork(pwrite_workload)
 
     def capture(probes: str):
-        _, artifacts = sh.wprof_capture_json(
+        artifacts = sh.wprof_capture_json(
             f"""-d 1s -p $write_pid -p $pwrite_pid
                 -U 'tp:syscalls:sys_exit_write | name:tp_write_exit |'
                 -U 'tp:syscalls:sys_exit_pwrite64 | name:tp_pwrite_exit |'
@@ -457,7 +458,7 @@ def kprobe_inlined_and_standalone_events(sh: Sh) -> None:
 def kprobe_inlined_and_standalone_stacks(sh: Sh) -> None:
     writer = sh.fork(write_workload)
     pwriter = sh.fork(pwrite_workload)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 1s --stacks=utrace -p $write_pid -p $pwrite_pid -U 'k:vfs_write(stack)'",
         write_pid=writer.pid, pwrite_pid=pwriter.pid,
     )
@@ -503,7 +504,7 @@ def kprobe_inline_only(sh: Sh) -> None:
             time.sleep(0.01)
 
     reader = sh.fork(drain_pipe)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $pid
            -U 'k:pipe_buf_release | name:no_selector |'
            -U 'k:pipe_buf_release@include/linux/pipe_fs_i.h | name:with_selector |'
@@ -549,7 +550,7 @@ def tracepoint_fields(sh: Sh) -> None:
     # Probe arguments translated as:
     #   arg:fd     [READ_CTX, READ_VAL(fd_offset)]
     #   arg:count  [READ_CTX, READ_VAL(count_offset)]
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 1s -p $pid -U 'tp:syscalls:sys_enter_read (arg:fd, arg:count) | name:ctx_read |'", pid=reader.pid)
     assert_events(artifacts.json.select(name="ctx_read"), {"t": "utrace_instant", "args": {"fd": 42, "count": 17}})
 
@@ -573,7 +574,7 @@ def usdt_and_kprobe_cookies(sh: Sh) -> None:
     #   usdt:test:ints               arg:1     [READ_ARG(1)]
     #
     # Attach the kprobe first so the USDT wprof cookie (1) differs from its libbpf spec ID (0).
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $pid
            -U 'k:__x64_sys_clock_nanosleep (arg:0.si/name(flags)) | name:sleep_entry |'
            -U 'usdt:test:ints (path:$binary, arg:0, arg:1)'""", pid=worker.pid, binary=binary)
@@ -593,7 +594,7 @@ def raw_tracepoint_slots(sh: Sh) -> None:
     #   arg:1     [READ_ARG(1)]
     #
     # UTRACE_PF_RAW_TP makes READ_ARG index the raw tracepoint's u64 slots.
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 1s -p $pid -U 'raw_tp:sys_exit (arg:0.di/name(fd), arg:1/name(result))'", pid=reader.pid)
     # The worker's sleeps also produce syscall exits.
     exits = artifacts.json.select(lambda e: e.task.pid == reader.pid, t="utrace_instant", name="sys_exit")
@@ -623,7 +624,7 @@ def bpf_span_args_and_return(sh: Sh) -> None:
         #   fentry  arg:fd     [READ_ARG(0)]
         #   fentry  arg:count  [READ_ARG(1)]
         #   fexit   arg:ret    [READ_ARG(RET)]
-        _, artifacts = sh.wprof_capture_json(
+        artifacts = sh.wprof_capture_json(
             "-d 1s -p $pid -U 'bpfspan:$prog_id:global_read (arg:fd, arg:count, arg:ret)'",
             pid=reader.pid, prog_id=prog_id)
     assert_events(artifacts.json.select(name="global_read"), [
@@ -643,7 +644,7 @@ def kprobe_args_and_return(sh: Sh) -> None:
     # Probe arguments translated as:
     #   k, kspan entry    arg:0.di  [READ_ARG(0), READ_VAL(offsetof(struct pt_regs, di))]
     #   kret, kspan exit  arg:ret   [READ_ARG(RET)]
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $pid
            -U 'kspan:__x64_sys_read (arg:0.di/name(fd), arg:ret) | name:read_span |'
            -U 'k:__x64_sys_read (arg:0.di/name(fd)) | name:read_entry |'
@@ -734,7 +735,7 @@ def kprobe_user_string(sh: Sh) -> None:
     #
     # The buffer is a user space address and has bit 63 clear,
     # selecting bpf_probe_read_user_str.
-    _, artifacts = sh.wprof_capture_json("-d 1s -p $pid -U 'k:vfs_write (arg:buf)'", pid=writer.pid)
+    artifacts = sh.wprof_capture_json("-d 1s -p $pid -U 'k:vfs_write (arg:buf)'", pid=writer.pid)
     assert_events(artifacts.json.select(name="vfs_write"), {"t": "utrace_instant", "args": {"buf": "wprof"}})
 
 
@@ -761,7 +762,7 @@ def kprobe_kernel_string(sh: Sh) -> None:
     #
     # The path is a kernel space address and has bit 63 set,
     # selecting bpf_probe_read_kernel_str.
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 1s -p $pid -U 'k:link_path_walk (arg:name/name(path))'", pid=worker.pid)
     assert_events(artifacts.json.select(name="link_path_walk"), {"t": "utrace_instant", "args": {"path": marker}})
 
@@ -785,7 +786,7 @@ def uprobe_user_string(sh: Sh) -> None:
     #
     # Probe arguments translated as:
     #   arg:0:str  [READ_ARG(0), READ_STR(0)]
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 1s -p $pid -U 'u:puts (pid:$pid, arg:0:str/name(text))'", pid=worker.pid)
     assert_events(artifacts.json.select(name="puts"), {"t": "utrace_instant", "args": {"text": "wprof"}})
 
@@ -801,7 +802,7 @@ def signed_and_unsigned_return(sh: Sh) -> None:
     # Probe arguments translated as:
     #   arg:ret::cast<s8>:u64  [READ_ARG(RET, size=1, SIGNED)]
     #   arg:ret::cast<u8>:u64  [READ_ARG(RET, size=1)]
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         """-d 1s -p $pid
            -U 'kret:__x64_sys_read (arg:ret::cast<s8>:u64/name(sx)) | name:sign |'
            -U 'kret:__x64_sys_read (arg:ret::cast<u8>:u64/name(zx)) | name:zero |'""", pid=reader.pid)
@@ -829,7 +830,7 @@ def signed_and_unsigned_return(sh: Sh) -> None:
 def resolve_arg_name(sh: Sh) -> None:
     reader = sh.fork(read_loop)
     prog_id = sh.enter_context(read_bpf_target())
-    _, artifacts = sh.wprof_capture_json("""
+    artifacts = sh.wprof_capture_json("""
         -d 1s -p $pid
         -U 'tp:syscalls:sys_enter_read   (arg:0, arg:count)           | name:tp      |'
         -U 'raw_tp:sched_switch          (arg:prev.pid)               | name:raw_tp  |'
@@ -873,7 +874,7 @@ def resolve_arg_name(sh: Sh) -> None:
 def resolve_arg_name_bpf_ctx(sh: Sh) -> None:
     reader = sh.fork(read_loop)
     with read_bpf_target() as prog_id:
-        _, artifacts = sh.wprof_capture_json(
+        artifacts = sh.wprof_capture_json(
             "-d 1s -p $pid -U 'bpf:$prog_id (arg:ctx::cast<struct syscall_trace_enter *>.args[0])'",
             pid=reader.pid, prog_id=prog_id)
     assert_events(artifacts.json.select(name="on_read"), {"t": "utrace_instant", "args": {"args": 42}})
@@ -910,7 +911,7 @@ def expand_wildcard_args(sh: Sh) -> None:
     selectors = " ".join(f"-U '{kind}:$prog_id:global_read ({args}) | name:{name} |'"
                          for name, (kind, args, _) in cases.items())
     with read_bpf_target() as prog_id:
-        _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid, prog_id=prog_id)
+        artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid, prog_id=prog_id)
     for name, (_, _, expected) in cases.items():
         assert_events(artifacts.json.select(name=name), [{"name": name, **event} for event in expected])
 
@@ -930,7 +931,7 @@ def expand_wildcard_args_cnt(sh: Sh) -> None:
     binary = WORKLOADS / "usdt_args"
     worker = sh.run_binary(binary)
     # Both workloads sleep for 10 ms, allowing several iterations per capture.
-    _, artifacts = sh.wprof_capture_json("""
+    artifacts = sh.wprof_capture_json("""
         -d 50ms -p $reader -p $worker
         -U 'tp:syscalls:sys_enter_read         (arg:*) | name:tp |'
         -U 'raw_tp:sys_enter                   (arg:*) | name:raw_tp |'
@@ -976,7 +977,7 @@ def expand_wildcard_args_cnt(sh: Sh) -> None:
 @test
 def expand_wildcard_args_renamed(sh: Sh) -> None:
     reader = sh.fork(read_loop)
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 1s -p $pid -U 'tp:syscalls:sys_enter_read (arg:count/name(bytes), arg:*)'",
         pid=reader.pid)
     assert_events(artifacts.json.select(name="sys_enter_read"), {
@@ -1022,7 +1023,7 @@ def arg_field_accessors(sh: Sh) -> None:
         "c8": ("arg:p.wide_enum",         {"wide_enum": -(1 << 40)}),
     }
     selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (args, _) in cases.items())
-    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
     for name, (_, expected) in cases.items():
         assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
 
@@ -1061,7 +1062,7 @@ def arg_arrelem_accessors(sh: Sh) -> None:
         "c5": ("arg:p.items[1].second", {"second": 44}),
     }
     selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (args, _) in cases.items())
-    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
     for name, (_, expected) in cases.items():
         assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
 
@@ -1099,7 +1100,7 @@ def arg_container_of(sh: Sh) -> None:
         "c4": ("arg:task.tgid::container_of<struct task_struct,tgid>.pid", {"pid": reader.pid}),
     }
     selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (args, _) in cases.items())
-    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
     for name, (_, expected) in cases.items():
         assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
 
@@ -1138,7 +1139,7 @@ def arg_cast(sh: Sh) -> None:
         "c4": (kprobe, "arg:count::cast<void *>:ptr", {"count": "0x11"}),
     }
     selectors = " ".join(f"-U '{target} ({args}) | name:{name} |'" for name, (target, args, _) in cases.items())
-    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
+    artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=reader.pid)
     for name, (_, _, expected) in cases.items():
         assert_events(artifacts.json.select(name=name), {"name": name, "t": "utrace_instant", "args": expected})
 
@@ -1191,7 +1192,7 @@ def arg_explicit_type(sh: Sh) -> None:
         "str":  "wprof",
     }
     selectors = " ".join(f"-U 'k:vfs_write (arg:buf:{t}) | name:{t} |'" for t in cases)
-    _, artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=writer.pid)
+    artifacts = sh.wprof_capture_json(f"-d 50ms -p $pid {selectors}", pid=writer.pid)
     for t, expected in cases.items():
         assert_events(artifacts.json.select(name=t), {"name": t, "t": "utrace_instant", "args": {"buf": expected}})
 
@@ -1209,7 +1210,7 @@ def arg_inferred_ptr(sh: Sh) -> None:
             nanosleep(ctypes.byref(delay), None)
 
     sleeper = sh.fork(sleep_loop)
-    _, artifacts = sh.wprof_capture_json("-d 50ms -p $pid -U 'k:get_timespec64 (arg:uts)'", pid=sleeper.pid)
+    artifacts = sh.wprof_capture_json("-d 50ms -p $pid -U 'k:get_timespec64 (arg:uts)'", pid=sleeper.pid)
     assert_events(artifacts.json.select(name="get_timespec64"),
                   {"t": "utrace_instant", "args": {"uts": hex(ctypes.addressof(delay))}})
 
@@ -1227,7 +1228,7 @@ def arg_unknown_type(sh: Sh) -> None:
 
     worker = sh.fork(workload)
     # A uretprobe has no return type information. Bare arg:ret must read -2**32 as u64.
-    _, artifacts = sh.wprof_capture_json(
+    artifacts = sh.wprof_capture_json(
         "-d 50ms -p $pid -U 'uret:atoll (pid:$pid, arg:ret)'", pid=worker.pid)
     assert_events(artifacts.json.select(name="atoll"), {"t": "utrace_instant", "args": {"ret": 0xffffffff00000000}})
 
@@ -1245,7 +1246,7 @@ def arg_unknown_type(sh: Sh) -> None:
 @test
 def arg_modifiers(sh: Sh) -> None:
     reader = sh.fork(read_loop)
-    _, artifacts = sh.wprof_capture_json("""
+    artifacts = sh.wprof_capture_json("""
         -d 50ms -p $pid -U 'tp:syscalls:sys_enter_read (
             arg:fd/x,
             arg:count/name(bytes),
