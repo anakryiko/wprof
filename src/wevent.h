@@ -317,53 +317,6 @@ static inline int wevent_prio(u8 prio)
 	return prio == 0xff ? -1 : prio;
 }
 
-/*
- * Get the fixed size of a wevent (not including trailing stack traces).
- * Returns 0 for unknown event kinds.
- */
-static inline size_t wevent_fixed_sz(const struct wevent *e)
-{
-	switch (e->kind) {
-	case EV_SWITCH:		return WEVENT_SZ(swtch);
-	case EV_TIMER:		return WEVENT_SZ(timer);
-	case EV_PMU_EVENT:	return WEVENT_SZ(pmu_event);
-	case EV_WAKING:		return WEVENT_SZ(waking);
-	case EV_WAKEUP_NEW:	return WEVENT_SZ(wakeup_new);
-	case EV_HARDIRQ_EXIT:	return WEVENT_SZ(hardirq);
-	case EV_SOFTIRQ_EXIT:	return WEVENT_SZ(softirq);
-	case EV_WQ_END:		return WEVENT_SZ(wq);
-	case EV_FORK:		return WEVENT_SZ(fork);
-	case EV_EXEC:		return WEVENT_SZ(exec);
-	case EV_TASK_RENAME:	return WEVENT_SZ(rename);
-	case EV_TASK_EXIT:	return WEVENT_SZ(task_exit);
-	case EV_TASK_FREE:	return WEVENT_SZ(task_free);
-	case EV_IPI_SEND:	return WEVENT_SZ(ipi_send);
-	case EV_IPI_EXIT:	return WEVENT_SZ(ipi);
-	case EV_REQ_EVENT:	return WEVENT_SZ(req);
-	case EV_REQ_TASK_EVENT:	return WEVENT_SZ(req_task);
-	case EV_SCX_DSQ_END:	return WEVENT_SZ(scx_dsq);
-	case EV_CUDA_KERNEL:	return WEVENT_SZ(cuda_kernel);
-	case EV_CUDA_MEMCPY:	return WEVENT_SZ(cuda_memcpy);
-	case EV_CUDA_MEMSET:	return WEVENT_SZ(cuda_memset);
-	case EV_CUDA_SYNC:	return WEVENT_SZ(cuda_sync);
-	case EV_CUDA_API:	return WEVENT_SZ(cuda_api);
-	case EV_CUDA_OVERHEAD:	return WEVENT_SZ(cuda_overhead);
-
-	case EV_PYTRACE_ENTRY:	return WEVENT_SZ(pytrace);
-	case EV_PYTRACE_EXIT:	return WEVENT_SZ(pytrace);
-
-	case EV_PYTORCH_ENTRY:	return wevent_pytorch_has_seq(e) ? WEVENT_RF_SEQ_SZ : WEVENT_RF_SZ;
-	case EV_PYTORCH_EXIT:	return WEVENT_RF_SZ;
-
-	case EV_UTRACE_INSTANT:
-	case EV_UTRACE_ENTRY:
-	case EV_UTRACE_EXIT:	return WEVENT_SZ(utrace);
-
-	case EV_CUDA_CALL:	return 0; /* CUDA_CALL is "merged" into CUDA_API */
-	default:		return 0;
-	}
-}
-
 static inline const char *wevent_kind_name(enum event_kind kind)
 {
 	switch (kind) {
