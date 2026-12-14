@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -150,6 +151,7 @@ static struct injectee *injmgr_add_injectee(struct tracee_state *tracee)
 	inj->pid = info->pid;
 	inj->ns_pid = info->ns_pid;
 	inj->proc_name = info->name;
+	inj->pid_fd = sys_pidfd_open(inj->pid, 0);
 	inj->uds_fd = info->uds_fd;
 	inj->tracee = tracee;
 	inj->ctx = info->run_ctx;
@@ -878,9 +880,20 @@ void injmgr_deactivate(void)
 		    inj->state != INJECTEE_SETUP_FAILED)
 			continue;
 
-		while (!inj->ctx->worker_thread_done &&
+		struct pollfd pfd = { .fd = inj->pid_fd, .events = POLLIN };
+		bool exited = false;
+
+		while (!inj->ctx->worker_thread_done && !exited &&
 		       (ktime_now_ns() - start_ts < LIBWPROFINJ_TEARDOWN_TIMEOUT_MS * 1000000ULL)) {
-			usleep(10000);
+			exited = poll(&pfd, 1, 10) > 0;
+		}
+
+		if (!inj->ctx->worker_thread_done && exited) {
+			eprintf("%s EXITED DURING TEARDOWN!\n", injectee_str(inj));
+			if (inj->state == INJECTEE_ACTIVE)
+				inj->state = INJECTEE_DIED;
+			injmgr_dump_tracee_log(inj);
+			continue;
 		}
 
 		if (!inj->ctx->worker_thread_done) {
@@ -944,6 +957,7 @@ void injmgr_teardown(void)
 	for (int i = 0; i < env.injectee_cnt; i++) {
 		struct injectee *inj = &env.injectees[i];
 
+		zclose(inj->pid_fd);
 		zclose(inj->uds_fd);
 		zclose(inj->cuda_events_fd);
 		zclose(inj->cuda_respool_fd);

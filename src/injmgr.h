@@ -75,6 +75,7 @@ struct injectee {
 	const char *proc_name;
 
 	struct tracee_state *tracee;
+	int pid_fd;			/* -1 if pidfd_open() failed */
 	int uds_fd;
 	struct inj_run_ctx *ctx;
 	int lib_fd;			/* libwprofinj.so memfd, for USDT attach */
