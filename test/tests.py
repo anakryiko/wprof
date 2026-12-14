@@ -345,10 +345,10 @@ class Sh(ExitStack):
         return artifacts
 
     def wprof_capture_json(self, parameters: str, *, timeout: float = 60, no_dwarf: bool = False, check: bool = True,
-                           **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
+                           **substitutions: object) -> Artifacts:
         """Capture data and JSON, raising on a nonzero exit status unless check=False."""
-        return self._wprof_wait("-D $data -J $json " + parameters, timeout=timeout, check=check,
-                                no_dwarf=no_dwarf, **substitutions)
+        return self.wprof_capture_data("-J $json " + parameters, timeout=timeout, check=check,
+                                       no_dwarf=no_dwarf, **substitutions)
 
     def wprof_replay(self, capture: Artifacts, parameters: str = "", *, timeout: float = 60, no_dwarf: bool = False,
                      check: bool = True, **substitutions: object) -> Artifacts:
