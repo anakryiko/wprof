@@ -240,10 +240,26 @@ typedef struct CUPTI_PACKED_ALIGNMENT {
 } CUpti_ActivityMemcpy;
 
 /*
+ * Like kernel records, memcpy and memset records only grow across versions.
+ * CUpti_ActivityMemcpy5, CUpti_ActivityMemcpyPtoP4 and CUpti_ActivityMemset4
+ * came with CUDA 11.6 (CUPTI_API_VERSION_MEMCPY5).
+ */
+#define CUPTI_API_VERSION_MEMCPY5 17
+
+typedef struct CUPTI_PACKED_ALIGNMENT {
+	CUpti_ActivityMemcpy m;
+
+	uint64_t graphNodeId;
+	uint32_t graphId;
+	uint32_t channelID;
+	CUpti_ChannelType channelType;
+	uint32_t pad2;
+} CUpti_ActivityMemcpy5;
+
+/*
  * Peer-to-peer memory copy (CUPTI_ACTIVITY_KIND_MEMCPY2), record struct
- * CUpti_ActivityMemcpyPtoP*. Only the prefix through correlationId is declared;
- * the trailing pad/reserved0/graph fields are not needed and their layout
- * depends on CUPTILP64.
+ * CUpti_ActivityMemcpyPtoP*. Only the prefix through correlationId is declared
+ * here, CUpti_ActivityMemcpyPtoP4 declares the rest with the CUPTILP64 layout.
  */
 typedef struct CUPTI_PACKED_ALIGNMENT {
 	CUpti_ActivityKind kind;
@@ -268,6 +284,16 @@ typedef struct CUPTI_PACKED_ALIGNMENT {
 } CUpti_ActivityMemcpyPtoP;
 
 typedef struct CUPTI_PACKED_ALIGNMENT {
+	CUpti_ActivityMemcpyPtoP p;
+
+	void *reserved0;
+	uint64_t graphNodeId;
+	uint32_t graphId;
+	uint32_t channelID;
+	CUpti_ChannelType channelType;
+} CUpti_ActivityMemcpyPtoP4;
+
+typedef struct CUPTI_PACKED_ALIGNMENT {
 	CUpti_ActivityKind kind;
 
 	uint32_t value;
@@ -287,6 +313,19 @@ typedef struct CUPTI_PACKED_ALIGNMENT {
 
 	void *reserved0;
 } CUpti_ActivityMemset;
+
+typedef struct CUPTI_PACKED_ALIGNMENT {
+	CUpti_ActivityMemset m;
+
+	uint64_t graphNodeId;
+	uint32_t graphId;
+	uint32_t channelID;
+	CUpti_ChannelType channelType;
+} CUpti_ActivityMemset4;
+
+_Static_assert(offsetof(CUpti_ActivityMemcpy5, channelType) == 80, "CUpti_ActivityMemcpy5 layout");
+_Static_assert(offsetof(CUpti_ActivityMemcpyPtoP4, channelType) == 88, "CUpti_ActivityMemcpyPtoP4 layout");
+_Static_assert(offsetof(CUpti_ActivityMemset4, channelType) == 80, "CUpti_ActivityMemset4 layout");
 
 typedef struct CUPTI_PACKED_ALIGNMENT {
 	CUpti_ActivityKind kind;

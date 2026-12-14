@@ -4659,6 +4659,14 @@ static void emit_cuda_memcpy(struct worker_state *w, const struct wevent *e)
 		}
 		emit_kv_int(IID_ANNK_CUDA_STREAM_ID, cu->stream_id);
 		emit_kv_int(IID_ANNK_CUDA_CONTEXT_ID, cu->ctx_id);
+		if (e->sz >= offsetofend(struct wevent, cuda_memcpy.graph_node_id)) {
+			if (cu->graph_id) {
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_ID, cu->graph_id);
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_NODE_ID, cu->graph_node_id);
+			}
+			emit_kv_int(IID_ANNK_CUDA_CHANNEL_ID, cu->channel_id);
+			emit_kv_str(IID_ANNK_CUDA_CHANNEL_TYPE, cuda_channel_type_str(cu->channel_type));
+		}
 
 		emit_flow_id2(FLOW_CUDA, task.pid, cu->corr_id);
 	}
@@ -4689,6 +4697,14 @@ static void emit_cuda_memcpy_json(struct worker_state *w, const struct wevent *e
 	json_kv_int(j, "dst_device_id", cu->dst_device_id);
 	json_kv_int(j, "stream_id", cu->stream_id);
 	json_kv_int(j, "corr_id", cu->corr_id);
+	if (e->sz >= offsetofend(struct wevent, cuda_memcpy.graph_node_id)) {
+		if (cu->graph_id) {
+			json_kv_uint(j, "graph_id", cu->graph_id);
+			json_kv_uint(j, "graph_node_id", cu->graph_node_id);
+		}
+		json_kv_uint(j, "channel_id", cu->channel_id);
+		json_kv_str(j, "channel_type", cuda_channel_type_str(cu->channel_type));
+	}
 	json_obj_end(j);
 }
 
@@ -4740,6 +4756,14 @@ static void emit_cuda_memset(struct worker_state *w, const struct wevent *e)
 		emit_kv_int(IID_ANNK_CUDA_DEVICE_ID, cu->device_id);
 		emit_kv_int(IID_ANNK_CUDA_STREAM_ID, cu->stream_id);
 		emit_kv_int(IID_ANNK_CUDA_CONTEXT_ID, cu->ctx_id);
+		if (e->sz >= offsetofend(struct wevent, cuda_memset.graph_node_id)) {
+			if (cu->graph_id) {
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_ID, cu->graph_id);
+				emit_kv_int(IID_ANNK_CUDA_GRAPH_NODE_ID, cu->graph_node_id);
+			}
+			emit_kv_int(IID_ANNK_CUDA_CHANNEL_ID, cu->channel_id);
+			emit_kv_str(IID_ANNK_CUDA_CHANNEL_TYPE, cuda_channel_type_str(cu->channel_type));
+		}
 
 		emit_flow_id2(FLOW_CUDA, task.pid, cu->corr_id);
 	}
@@ -4766,6 +4790,14 @@ static void emit_cuda_memset_json(struct worker_state *w, const struct wevent *e
 	json_kv_int(j, "device_id", cu->device_id);
 	json_kv_int(j, "stream_id", cu->stream_id);
 	json_kv_int(j, "corr_id", cu->corr_id);
+	if (e->sz >= offsetofend(struct wevent, cuda_memset.graph_node_id)) {
+		if (cu->graph_id) {
+			json_kv_uint(j, "graph_id", cu->graph_id);
+			json_kv_uint(j, "graph_node_id", cu->graph_node_id);
+		}
+		json_kv_uint(j, "channel_id", cu->channel_id);
+		json_kv_str(j, "channel_type", cuda_channel_type_str(cu->channel_type));
+	}
 	json_obj_end(j);
 }
 

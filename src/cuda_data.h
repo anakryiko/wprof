@@ -153,6 +153,11 @@ struct wcuda_event {
 			u8 copy_kind;
 			u8 src_kind;
 			u8 dst_kind;
+			/* zeroed if CUPTI predates CUpti_ActivityMemcpy5 */
+			u8 channel_type;	/* enum wcuda_channel_type */
+			u32 channel_id;
+			u32 graph_id;
+			u64 graph_node_id;
 		} cuda_memcpy;
 		struct wcuda_cuda_api {
 			u64 end_ts;
@@ -172,6 +177,11 @@ struct wcuda_event {
 			u32 stream_id;
 			u32 value;
 			u8 mem_kind;
+			/* zeroed if CUPTI predates CUpti_ActivityMemset4 */
+			u8 channel_type;	/* enum wcuda_channel_type */
+			u32 channel_id;
+			u32 graph_id;
+			u64 graph_node_id;
 		} cuda_memset;
 		struct wcuda_cuda_sync {
 			u64 end_ts;
