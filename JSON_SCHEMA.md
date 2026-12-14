@@ -804,19 +804,27 @@ copies. For peer-to-peer copies, `kind` is `"PtoP"` and `src_device_id` /
 `dst_device_id` identify the source and destination GPUs; for regular copies
 both equal `device_id`.
 
-| Field           | Type   | Description                                  |
-|-----------------|--------|----------------------------------------------|
-| `task`          | task   | Host process owning the GPU context          |
-| `dur`           | float  | Transfer duration                            |
-| `byte_cnt`      | int    | Bytes transferred                            |
-| `kind`          | string | Copy direction (e.g., `"HtoD"`, `"DtoH"`, `"PtoP"`) |
-| `src_kind`      | string | Source memory kind                           |
-| `dst_kind`      | string | Destination memory kind                      |
-| `device_id`     | int    | GPU device ID the copy is attributed to      |
-| `src_device_id` | int    | Source GPU device ID (== `device_id` unless peer-to-peer) |
-| `dst_device_id` | int    | Destination GPU device ID (== `device_id` unless peer-to-peer) |
-| `stream_id`     | int    | CUDA stream ID                               |
-| `corr_id`       | int    | Correlation ID (links to host API)           |
+| Field           | Type   | Description                                                                 |
+|-----------------|--------|-----------------------------------------------------------------------------|
+| `task`          | task   | Host process owning the GPU context                                         |
+| `dur`           | float  | Transfer duration                                                           |
+| `byte_cnt`      | int    | Bytes transferred                                                           |
+| `kind`          | string | Copy direction (e.g., `"HtoD"`, `"DtoH"`, `"PtoP"`)                         |
+| `src_kind`      | string | Source memory kind                                                          |
+| `dst_kind`      | string | Destination memory kind                                                     |
+| `device_id`     | int    | GPU device ID the copy is attributed to                                     |
+| `src_device_id` | int    | Source GPU device ID (== `device_id` unless peer-to-peer)                   |
+| `dst_device_id` | int    | Destination GPU device ID (== `device_id` unless peer-to-peer)              |
+| `stream_id`     | int    | CUDA stream ID                                                              |
+| `corr_id`       | int    | Correlation ID (links to host API)                                          |
+| `graph_id`      | int    | *(optional)* CUDA graph ID; only for copies launched from a CUDA graph      |
+| `graph_node_id` | int    | *(optional)* CUDA graph node ID; only for copies launched from a CUDA graph |
+| `channel_id`    | int    | Hardware channel (queue) the copy was submitted to                          |
+| `channel_type`  | string | `"compute"`, `"async_memcpy"`, `"decomp"`, or `"unknown"`                   |
+
+`graph_*` and `channel_*` need CUPTI from CUDA 11.6 or newer. With older
+CUPTI, `graph_*` are absent, `channel_id` is 0 and `channel_type` is
+`"unknown"`. The same holds for `cuda_memset`.
 
 ```json
 {
@@ -833,21 +841,27 @@ both equal `device_id`.
   "src_device_id": 0,
   "dst_device_id": 0,
   "stream_id": 7,
-  "corr_id": 501
+  "corr_id": 501,
+  "channel_id": 3,
+  "channel_type": "compute"
 }
 ```
 
 #### `cuda_memset` — GPU memory set
 
-| Field       | Type   | Description                          |
-|-------------|--------|--------------------------------------|
-| `task`      | task   | Host process owning the GPU context  |
-| `dur`       | float  | Operation duration                   |
-| `byte_cnt`  | int    | Bytes set                            |
-| `kind`      | string | Memory kind                          |
-| `device_id` | int    | GPU device ID                        |
-| `stream_id` | int    | CUDA stream ID                       |
-| `corr_id`   | int    | Correlation ID (links to host API)   |
+| Field           | Type   | Description                                                                  |
+|-----------------|--------|------------------------------------------------------------------------------|
+| `task`          | task   | Host process owning the GPU context                                          |
+| `dur`           | float  | Operation duration                                                           |
+| `byte_cnt`      | int    | Bytes set                                                                    |
+| `kind`          | string | Memory kind                                                                  |
+| `device_id`     | int    | GPU device ID                                                                |
+| `stream_id`     | int    | CUDA stream ID                                                               |
+| `corr_id`       | int    | Correlation ID (links to host API)                                           |
+| `graph_id`      | int    | *(optional)* CUDA graph ID; only for memsets launched from a CUDA graph      |
+| `graph_node_id` | int    | *(optional)* CUDA graph node ID; only for memsets launched from a CUDA graph |
+| `channel_id`    | int    | Hardware channel (queue) the memset was submitted to                         |
+| `channel_type`  | string | `"compute"`, `"async_memcpy"`, `"decomp"`, or `"unknown"`                    |
 
 ```json
 {
@@ -860,7 +874,9 @@ both equal `device_id`.
   "kind": "device",
   "device_id": 0,
   "stream_id": 7,
-  "corr_id": 502
+  "corr_id": 502,
+  "channel_id": 3,
+  "channel_type": "compute"
 }
 ```
 

@@ -787,6 +787,10 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_memcpy.copy_kind = e->cuda_memcpy.copy_kind;
 		dst->cuda_memcpy.src_kind = e->cuda_memcpy.src_kind;
 		dst->cuda_memcpy.dst_kind = e->cuda_memcpy.dst_kind;
+		dst->cuda_memcpy.channel_type = e->cuda_memcpy.channel_type;
+		dst->cuda_memcpy.channel_id = e->cuda_memcpy.channel_id;
+		dst->cuda_memcpy.graph_id = e->cuda_memcpy.graph_id;
+		dst->cuda_memcpy.graph_node_id = e->cuda_memcpy.graph_node_id;
 		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memcpy.device_id);
 		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memcpy.src_device_id);
 		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memcpy.dst_device_id);
@@ -804,6 +808,10 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_memset.stream_id = e->cuda_memset.stream_id;
 		dst->cuda_memset.value = e->cuda_memset.value;
 		dst->cuda_memset.mem_kind = e->cuda_memset.mem_kind;
+		dst->cuda_memset.channel_type = e->cuda_memset.channel_type;
+		dst->cuda_memset.channel_id = e->cuda_memset.channel_id;
+		dst->cuda_memset.graph_id = e->cuda_memset.graph_id;
+		dst->cuda_memset.graph_node_id = e->cuda_memset.graph_node_id;
 		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_memset.device_id);
 		break;
 

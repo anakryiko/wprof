@@ -137,6 +137,7 @@ static u64 gpu_to_cpu_time_ns(u64 gpu_ts)
 }
 
 static bool cupti_has_kernel9;
+static bool cupti_has_memcpy5;
 static u32 cupti_version;
 
 /* ==================== CUDA device properties ==================== */
@@ -265,6 +266,7 @@ static void detect_cupti_version(void)
 	log("CUPTI version:%u\n", cupti_version);
 
 	cupti_has_kernel9 = cupti_version >= CUPTI_API_VERSION_KERNEL9;
+	cupti_has_memcpy5 = cupti_version >= CUPTI_API_VERSION_MEMCPY5;
 }
 
 static void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_num_records)
@@ -407,6 +409,7 @@ static int handle_cupti_record(CUpti_Activity *rec)
 	}
 	case CUPTI_ACTIVITY_KIND_MEMCPY: {
 		CUpti_ActivityMemcpy *r = (CUpti_ActivityMemcpy *)rec;
+		CUpti_ActivityMemcpy5 *r5 = cupti_has_memcpy5 ? (CUpti_ActivityMemcpy5 *)rec : NULL;
 
 		u64 start_ts = gpu_to_cpu_time_ns(r->start);
 		u64 end_ts = gpu_to_cpu_time_ns(r->end);
@@ -431,10 +434,17 @@ static int handle_cupti_record(CUpti_Activity *rec)
 				.ctx_id = r->contextId,
 			},
 		};
+		if (r5) {
+			e.cuda_memcpy.channel_type = r5->channelType;
+			e.cuda_memcpy.channel_id = r5->channelID;
+			e.cuda_memcpy.graph_id = r5->graphId;
+			e.cuda_memcpy.graph_node_id = r5->graphNodeId;
+		}
 		return cuda_dump_event(&e);
 	}
 	case CUPTI_ACTIVITY_KIND_MEMCPY2: {
 		CUpti_ActivityMemcpyPtoP *r = (CUpti_ActivityMemcpyPtoP *)rec;
+		CUpti_ActivityMemcpyPtoP4 *r4 = cupti_has_memcpy5 ? (CUpti_ActivityMemcpyPtoP4 *)rec : NULL;
 
 		u64 start_ts = gpu_to_cpu_time_ns(r->start);
 		u64 end_ts = gpu_to_cpu_time_ns(r->end);
@@ -459,6 +469,12 @@ static int handle_cupti_record(CUpti_Activity *rec)
 				.ctx_id = r->contextId,
 			},
 		};
+		if (r4) {
+			e.cuda_memcpy.channel_type = r4->channelType;
+			e.cuda_memcpy.channel_id = r4->channelID;
+			e.cuda_memcpy.graph_id = r4->graphId;
+			e.cuda_memcpy.graph_node_id = r4->graphNodeId;
+		}
 		return cuda_dump_event(&e);
 	}
 	case CUPTI_ACTIVITY_KIND_DRIVER:
@@ -551,6 +567,7 @@ static int handle_cupti_record(CUpti_Activity *rec)
 	}
 	case CUPTI_ACTIVITY_KIND_MEMSET: {
 		CUpti_ActivityMemset *r = (CUpti_ActivityMemset *)rec;
+		CUpti_ActivityMemset4 *r4 = cupti_has_memcpy5 ? (CUpti_ActivityMemset4 *)rec : NULL;
 
 		u64 start_ts = gpu_to_cpu_time_ns(r->start);
 		u64 end_ts = gpu_to_cpu_time_ns(r->end);
@@ -572,6 +589,12 @@ static int handle_cupti_record(CUpti_Activity *rec)
 				.mem_kind = r->memoryKind,
 			},
 		};
+		if (r4) {
+			e.cuda_memset.channel_type = r4->channelType;
+			e.cuda_memset.channel_id = r4->channelID;
+			e.cuda_memset.graph_id = r4->graphId;
+			e.cuda_memset.graph_node_id = r4->graphNodeId;
+		}
 		return cuda_dump_event(&e);
 	}
 	case CUPTI_ACTIVITY_KIND_SYNCHRONIZATION: {
