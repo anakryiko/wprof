@@ -224,6 +224,7 @@ struct wevent {
 			u32 graph_id;
 			u64 graph_node_id;
 			u32 cluster_x, cluster_y, cluster_z;
+			s32 priority;		/* zeroed if CUPTI predates CUpti_ActivityKernel11 */
 		} cuda_kernel;
 
 		struct wevent_cuda_memcpy {

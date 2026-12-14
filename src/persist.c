@@ -769,6 +769,7 @@ int persist_cuda_event(struct persist_state *ps, const struct wcuda_event *e, st
 		dst->cuda_kernel.cluster_x = e->cuda_kernel.cluster_x;
 		dst->cuda_kernel.cluster_y = e->cuda_kernel.cluster_y;
 		dst->cuda_kernel.cluster_z = e->cuda_kernel.cluster_z;
+		dst->cuda_kernel.priority = e->cuda_kernel.priority;
 		persist_cuda_gpu(ps, host_pid, proc_name, cuda_hdr, cuda_strs, e->cuda_kernel.device_id);
 		break;
 
