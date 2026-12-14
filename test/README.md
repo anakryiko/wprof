@@ -205,6 +205,7 @@ wprof-tests-current/
             test-stderr.log.gz
             wprof-stdout-0.log.gz
             wprof-stderr-0.log.gz
+            trace-0.data.gz
             trace-0.json.gz
 ```
 

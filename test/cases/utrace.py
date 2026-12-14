@@ -699,18 +699,14 @@ def kernel_string_field_and_pid_filter(sh: Sh) -> None:
             time.sleep(0.1)
 
     worker = sh.fork(fork_loop)
-    recording = sh.tempfile()
     # Kernel side call chain:
     #   clone(2) -> kernel_clone -> wake_up_new_task(child), running in the parent
     #
     # Probe arguments translated as:
     #   arg:0.comm  [READ_ARG(0), READ_STR(offsetof(struct task_struct, comm), KERNEL)]
-    proc, capture = sh.wprof("-d 1s -p $pid -D $recording -U 'k:wake_up_new_task (arg:0.comm/name(comm))'",
-                             pid=worker.pid, recording=recording.name)
-    assert proc.wait(timeout=60) == 0, capture.stderr
+    capture = sh.wprof_capture_data("-d 1s -p $pid -U 'k:wake_up_new_task (arg:0.comm/name(comm))'", pid=worker.pid)
     # Override the saved PID filter so replay can reveal events leaked during capture.
-    proc, replay = sh.wprof("-R -D $recording -n '*' -J $json", recording=recording.name)
-    assert proc.wait(timeout=60) == 0, replay.stderr
+    replay = sh.wprof_replay(capture, "-n '*' -J $json")
     events = replay.json.select(t="utrace_instant", name="wake_up_new_task")
     assert len(events) >= 2, "need two worker forks with an excluded child's fork between them"
     assert_equal({e.task.pid for e in events}, {worker.pid})

@@ -80,13 +80,19 @@ def open_artifact(path: Path) -> IO[str]:
     return gzip.open(path.with_name(path.name + ".gz"), "rt")
 
 
+def copy_and_compress(path: Path) -> None:
+    with TemporaryDirectory(dir=path.parent) as staging:
+        compressed = Path(staging) / (path.name + ".gz")
+        with path.open("rb") as source, gzip.open(compressed, "wb", compresslevel=1) as target:
+            shutil.copyfileobj(source, target)
+        compressed.replace(path.parent / compressed.name)
+
+
 def compress_artifacts(directory: Path) -> None:
     # Writers have finished; remove originals only after compression succeeds.
     for path in directory.rglob("*"):
         if path.is_file() and path.suffix in (".json", ".log"):
-            compressed = path.with_name(path.name + ".gz")
-            with path.open("rb") as source, gzip.open(compressed, "wb", compresslevel=1) as target:
-                shutil.copyfileobj(source, target)
+            copy_and_compress(path)
             path.unlink()
 
 
@@ -140,6 +146,7 @@ class Artifacts:
     count: int = 0
 
     def __post_init__(self) -> None:
+        self.data_path = self.directory / f"trace-{self.count}.data"
         self.json_path = self.directory / f"trace-{self.count}.json"
         self.stdout_path = self.directory / f"wprof-stdout-{self.count}.log"
         self.stderr_path = self.directory / f"wprof-stderr-{self.count}.log"
@@ -232,11 +239,22 @@ def assert_equal(actual: object, expected: object) -> None:
     raise AssertionError(message)
 
 
+class LookupDict(dict):
+    def __init__(self, lookup):
+        super().__init__()
+        self.lookup = lookup
+
+    def __missing__(self, key):
+        self[key] = value = self.lookup(key)
+        return value
+
+
 class Sh(ExitStack):
-    def __init__(self, directory: Path, binary: Path):
+    def __init__(self, directory: Path, binary: Path, *, keep_artifacts: bool = False):
         super().__init__()
         self.directory = directory
         self.binary = binary
+        self.keep_artifacts = keep_artifacts
         self.count = 0
 
     def tempfile(self, **kwargs):
@@ -266,23 +284,42 @@ class Sh(ExitStack):
     def run_binary(self, binary: str | Path) -> subprocess.Popen[bytes]:
         return self.shell("exec " + shlex.quote(str(binary)))
 
+    # Create /tmp/wprof-*.data, artifacts.data_path is potentially on
+    # a 9p mount, which does not support mmap(), wprof needs to be
+    # able to mmap() this file. Expose the file through a symlink at
+    # artifacts.data_path. On exit, save a compressed copy if keep_artifacts
+    # is set or the test is failing, then remove the symlink.
+    def _create_recording(self, artifacts: Artifacts) -> str:
+        prefix = f"wprof-{self.directory.name}-{artifacts.count}-"
+        recording = self.tempfile(prefix=prefix, suffix=".data")
+        path = artifacts.data_path
+        path.symlink_to(recording.name)
+        self.callback(path.unlink)
+
+        def save(exc_type, exc, tb):
+            if self.keep_artifacts or exc_type is not None:
+                copy_and_compress(path)
+
+        self.push(save)
+        return recording.name
+
     def wprof(self, parameters: str, *, no_dwarf: bool = False,
               **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
         artifacts = Artifacts(self.directory, self.count)
         self.count += 1
-        # Put wprof's raw output in /tmp. Can't use `self.directory`
-        # because wprof memory maps the output file, while VM
-        # runners mount the test directory via 9p protocol and mmap
-        # is not available.
-        recording = self.enter_context(NamedTemporaryFile(
-            dir="/tmp",
-            prefix=f"wprof-{self.directory.name}-{artifacts.count}-",
-            suffix=".data",
-        ))
-        # Touch json file before wprof creates it, such that user
-        # running the tests owns it, not the root.
-        artifacts.json_path.touch()
-        values = {**substitutions, "data": recording.name, "json": artifacts.json_path}
+
+        def lookup(key):
+            match key:
+                case "data":
+                    return self._create_recording(artifacts)
+                case "json":
+                    # Create the file as the test user before wprof runs as root.
+                    artifacts.json_path.touch()
+                    return artifacts.json_path
+                case _:
+                    return substitutions[key]
+
+        values = LookupDict(lookup)
         # Substitute after tokenization so spaces and shell metacharacters
         # in values stay inside one argument.
         args = [Template(arg).substitute(values) for arg in shlex.split(parameters)]
@@ -292,14 +329,34 @@ class Sh(ExitStack):
             process = self.shell(command, stdout=stdout, stderr=stderr)
         return process, artifacts
 
-    def wprof_capture_json(self, parameters: str, *, timeout: float = 60, no_dwarf: bool = False, check: bool = True,
-                           **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
-        """Capture data and JSON, raising on a nonzero exit status unless check=False."""
-        process, artifacts = self.wprof("-D $data -J $json " + parameters, no_dwarf=no_dwarf, **substitutions)
+    def _wprof_wait(self, parameters: str, *, timeout: float, check: bool, no_dwarf: bool,
+                    **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
+        process, artifacts = self.wprof(parameters, no_dwarf=no_dwarf, **substitutions)
         status = process.wait(timeout=timeout)
         if check and status != 0:
             raise AssertionError(f"wprof exited with status {status}\n{artifacts.stderr}")
         return process, artifacts
+
+    def wprof_capture_data(self, parameters: str, *, timeout: float = 60, no_dwarf: bool = False, check: bool = True,
+                           **substitutions: object) -> Artifacts:
+        """Capture data, raising on a nonzero exit status unless check=False."""
+        _, artifacts = self._wprof_wait("-D $data " + parameters, timeout=timeout, check=check,
+                                        no_dwarf=no_dwarf, **substitutions)
+        return artifacts
+
+    def wprof_capture_json(self, parameters: str, *, timeout: float = 60, no_dwarf: bool = False, check: bool = True,
+                           **substitutions: object) -> tuple[subprocess.Popen[bytes], Artifacts]:
+        """Capture data and JSON, raising on a nonzero exit status unless check=False."""
+        return self._wprof_wait("-D $data -J $json " + parameters, timeout=timeout, check=check,
+                                no_dwarf=no_dwarf, **substitutions)
+
+    def wprof_replay(self, capture: Artifacts, parameters: str = "", *, timeout: float = 60, no_dwarf: bool = False,
+                     check: bool = True, **substitutions: object) -> Artifacts:
+        """Replay a capture and return the artifacts from this run."""
+        substitutions["recording"] = capture.data_path
+        _, artifacts = self._wprof_wait("-R -D $recording " + parameters, timeout=timeout, check=check,
+                                        no_dwarf=no_dwarf, **substitutions)
+        return artifacts
 
 
 def match_test_name(name: str, pattern: str) -> bool:
@@ -489,7 +546,7 @@ def run_test(name, binary, report):
     directory.mkdir()
     record = report.begin(name, directory)
     try:
-        with capture_output(directory), chdir(directory), Sh(directory, binary) as sh:
+        with capture_output(directory), chdir(directory), Sh(directory, binary, keep_artifacts=report.keep_artifacts) as sh:
             TESTS[name].run(sh)
     except Exception:
         # A cleanup failure also fails the test; chained tracebacks retain the body failure.
