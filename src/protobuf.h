@@ -130,10 +130,22 @@ const char *cuda_memory_kind_str(int kind);
 const char *cuda_overhead_kind_str(int kind);
 int cuda_overhead_kind_compact(u32 raw_overhead_kind);
 
-enum pb_static_iid {
-	IID_NONE = 0,
+/*
+ * Perfetto interns strings per InternedData table, each table with its own
+ * iid space, so the fixed strings of each table are numbered from 1.
+ */
+enum pb_str_table {
+	PB_STR_CAT,		/* event_categories */
+	PB_STR_NAME,		/* event_names */
+	PB_STR_ANNK,		/* debug_annotation_names */
+	PB_STR_ANNV,		/* debug_annotation_string_values */
+	NR_PB_STR_TABLES,
+};
 
-	CAT_START_IID, __CAT_RESET_IID = CAT_START_IID - 1,
+enum { IID_NONE = 0 };
+
+enum pb_cat_iid {
+	CAT_START_IID = 1, __CAT_RESET_IID = CAT_START_IID - 1,
 		IID_CAT_ONCPU,					/* ONCPU */
 		IID_CAT_OFFCPU,					/* OFFCPU */
 		IID_CAT_HARDIRQ,				/* HARDIRQ */
@@ -184,8 +196,10 @@ enum pb_static_iid {
 		IID_CAT_TIMER_CALLSTACK,			/* TIMER_CALLSTACK */
 		IID_CAT_PMU_EVENT,				/* PMU */
 	CAT_END_IID,
+};
 
-	NAME_START_IID, __NAME_RESET_IID = NAME_START_IID - 1,
+enum pb_name_iid {
+	NAME_START_IID = 1, __NAME_RESET_IID = NAME_START_IID - 1,
 		IID_NAME_TIMER,					/* TIMER */
 		IID_NAME_EXEC,					/* EXEC */
 		IID_NAME_EXIT,					/* EXIT */
@@ -227,8 +241,10 @@ enum pb_static_iid {
 		IID_NAME_CUDA_OVERHEAD,				/* overhead:... */
 		IID_NAME_CUDA_OVERHEAD_LAST = IID_NAME_CUDA_OVERHEAD + NR_CUDA_OVERHEAD_KIND - 1,
 	NAME_END_IID,
+};
 
-	ANNK_START_IID, __ANNK_RESET_IID = ANNK_START_IID - 1,
+enum pb_annk_iid {
+	ANNK_START_IID = 1, __ANNK_RESET_IID = ANNK_START_IID - 1,
 		IID_ANNK_CPU,					/* cpu */
 		IID_ANNK_NUMA_NODE,				/* numa_node */
 		IID_ANNK_SWITCH_TO,				/* switch_to */
@@ -315,8 +331,10 @@ enum pb_static_iid {
 		IID_ANNK_PYTRACE_LINENO,			/* lineno */
 		IID_ANNK_SAMPLE_PERIOD,				/* sample_period */
 	ANNK_END_IID,
+};
 
-	ANNV_START_IID, __ANNV_RESET_IID = ANNV_START_IID - 1,
+enum pb_annv_iid {
+	ANNV_START_IID = 1, __ANNV_RESET_IID = ANNV_START_IID - 1,
 		IID_ANNV_SOFTIRQ_ACTION,			/* sched, net-rx, rcu, ... */
 		IID_ANNV_SOFTIRQ_ACTION_LAST = IID_ANNV_SOFTIRQ_ACTION + NR_SOFTIRQS - 1,
 		IID_ANNV_WAKING_REASON,				/* preempted, waking, etc. */
@@ -334,11 +352,13 @@ enum pb_static_iid {
 		IID_ANNV_CUDA_OVERHEAD_KIND,			/* driver_compiler, buffer_flush, etc. */
 		IID_ANNV_CUDA_OVERHEAD_KIND_LAST = IID_ANNV_CUDA_OVERHEAD_KIND + NR_CUDA_OVERHEAD_KIND - 1,
 	ANNV_END_IID,
-
-	IID_FIXED_LAST_ID,
 };
 
-const char *pb_static_str(enum pb_static_iid);
+/* runtime-interned strings go into every table, so their iids start past all fixed ones */
+#define __IID_MAX(a, b) ((int)(a) > (int)(b) ? (int)(a) : (int)(b))
+enum { IID_FIXED_LAST_ID = __IID_MAX(__IID_MAX(CAT_END_IID, NAME_END_IID), __IID_MAX(ANNK_END_IID, ANNV_END_IID)) };
+
+const char *pb_static_str(enum pb_str_table table, int iid);
 
 int wpb_stream_write(void *ctx, const uint8_t *buf, size_t count);
 
