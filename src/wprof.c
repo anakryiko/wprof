@@ -3404,13 +3404,12 @@ int main(int argc, char **argv)
 			cuda_rec_cnt += inj->ctx->cupti_rec_cnt;
 	}
 
-	/*
-	 * Successful injection can yield no CUPTI records, for example if CUPTI is busy.
-	 * ST_CUDA is shared by CUPTI and CUDA BPF.
-	 */
-	env.capture_cuda = cuda_rec_cnt > 0;
-	if (env.capture_cuda == FALSE && env.capture_cuda_bpf == FALSE)
-		env.requested_stack_traces &= ~ST_CUDA;
+	if (cuda_rec_cnt == 0) {
+		/* don't claim CUDA capture if no CUDA records were collected (e.g. CUPTI busy) */
+		if (env.capture_cuda_bpf != TRUE)
+			env.requested_stack_traces &= ~ST_CUDA;
+		env.capture_cuda = false;
+	}
 
 	if (!any_python) {
 		env.capture_pytrace = false;
