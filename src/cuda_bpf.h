@@ -8,6 +8,5 @@ struct bpf_state;
 /* Returns 1 when targets are ready, 0 if none, or a negative error. */
 int cuda_bpf_prepare(void);
 int cuda_bpf_attach(struct bpf_state *st);
-void cuda_bpf_cleanup(void);
 
 #endif /* __CUDA_BPF_H__ */

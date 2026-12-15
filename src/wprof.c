@@ -1794,7 +1794,6 @@ static void cleanup_bpf(struct bpf_state *st)
 	if (env.replay)
 		return;
 
-	cuda_bpf_cleanup();
 	wprof_bpf__destroy(st->skel);
 	st->skel = NULL;
 

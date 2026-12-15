@@ -121,7 +121,7 @@ static void free_apis(struct cuda_bpf_apis *apis)
 	apis->cnt = 0;
 }
 
-void cuda_bpf_cleanup(void)
+static void cuda_bpf_cleanup(void)
 {
 	for (size_t i = 0; i < target_cnt; i++)
 		free_target(&targets[i]);
