@@ -630,17 +630,6 @@ static int handle_session_end(void)
 		return 0;
 	session_ended = true;
 
-	finalize_cupti_activities();
-
-	if (cuda_chunker.cur) {
-		ret = cuda_dump_finalize();
-		if (ret) {
-			/* keep going so the other features still get finalized */
-			elog("Failed to finalize CUDA data dump: %d\n", ret);
-			err = err ?: ret;
-		}
-	}
-
 	/*
 	 * Finalize PyTorch before PyTrace: PyTorch teardown doesn't need the GIL,
 	 * while PyTrace's profiler uninstall takes it. Each is a no-op if its
@@ -656,6 +645,16 @@ static int handle_session_end(void)
 	if (ret) {
 		elog("Failed to finalize PyTrace data dump: %d\n", ret);
 		err = err ?: ret;
+	}
+
+	finalize_cupti_activities();
+
+	if (cuda_chunker.cur) {
+		ret = cuda_dump_finalize();
+		if (ret) {
+			elog("Failed to finalize CUDA data dump: %d\n", ret);
+			err = err ?: ret;
+		}
 	}
 
 	return err;
