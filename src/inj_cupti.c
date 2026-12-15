@@ -246,6 +246,13 @@ const struct wcuda_device *cuda_devices(u32 *cnt)
 	return cuda_devs;
 }
 
+void cuda_devices_free(void)
+{
+	free(cuda_devs);
+	cuda_devs = NULL;
+	cuda_dev_cnt = 0;
+}
+
 static void detect_cupti_version(void)
 {
 	if (cupti_get_version(&cupti_version) != CUPTI_SUCCESS) {
