@@ -26,7 +26,7 @@
 
 #include "inj.h"
 #include "inj_common.h"
-#include "strset.h"
+#include "inj_strpool.h"
 #include "cuda_data.h"
 #include "pytrace_data.h"
 
@@ -545,7 +545,7 @@ static struct chunker cuda_chunker;
 static FILE *cuda_respool_dump;		/* resource pool (header + string pool), written at finalize */
 
 #define CUDA_DUMP_MAX_STRS_SZ (1024 * 1024 * 1024)
-struct strset *cuda_respool_strs;
+struct strpool *cuda_respool_strs;
 
 int cuda_dump_event(struct wcuda_event *e)
 {
@@ -571,7 +571,7 @@ static int cuda_dump_setup(int events_fd, int respool_fd)
 {
 	int err;
 
-	cuda_respool_strs = strset__new(CUDA_DUMP_MAX_STRS_SZ, "", 1);
+	cuda_respool_strs = strpool__new(CUDA_DUMP_MAX_STRS_SZ);
 
 	err = chunker_init(&cuda_chunker, events_fd, INJ_FEAT_CUDA, CUDA_DUMP_BUF_SZ);
 	if (err)
@@ -591,7 +591,7 @@ static int cuda_dump_setup(int events_fd, int respool_fd)
 
 cleanup:
 	chunker_finalize(&cuda_chunker);
-	strset__free(cuda_respool_strs);
+	strpool__free(cuda_respool_strs);
 	cuda_respool_strs = NULL;
 	if (cuda_respool_dump) {
 		fclose(cuda_respool_dump);
@@ -614,14 +614,12 @@ int cuda_dump_finalize(void)
 	chunker_finalize(&cuda_chunker);
 
 	/* write the resource pool: header, device records, then the string pool */
-	const char *strs = strset__data(cuda_respool_strs);
-	size_t strs_sz = strset__data_size(cuda_respool_strs);
-
 	struct wcuda_data_hdr hdr;
 	init_wcuda_header(&hdr);
 	hdr.sess_start_ns = run_ctx->sess_start_ts;
 	hdr.sess_end_ns = run_ctx->sess_end_ts;
-	hdr.strs_sz = strs_sz;
+	hdr.strs_sz = strpool__size(cuda_respool_strs);
+	run_ctx->cupti_str_drop_cnt = strpool__drop_cnt(cuda_respool_strs);
 	hdr.cfg.dummy = 0;
 	const struct wcuda_device *devs = cuda_devices(&hdr.dev_cnt);
 
@@ -639,8 +637,8 @@ int cuda_dump_finalize(void)
 		return err;
 	}
 
-	if (fwrite(strs, 1, strs_sz, cuda_respool_dump) != strs_sz) {
-		err = -errno;
+	err = strpool__write(cuda_respool_strs, cuda_respool_dump);
+	if (err) {
 		elog("Failed to write strings to CUDA resource pool: %d\n", err);
 		return err;
 	}

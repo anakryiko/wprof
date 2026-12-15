@@ -16,8 +16,8 @@
 #include <usdt.h>
 
 #include "wprof_cupti.h"
-#include "strset.h"
 #include "inj.h"
+#include "inj_strpool.h"
 #include "inj_common.h"
 #include "cuda_data.h"
 
@@ -203,7 +203,7 @@ static void cuda_query_devices(void)
 			break;
 
 		cu_device_get_name(name, sizeof(name), dev);
-		name_off = strset__add_str(cuda_respool_strs, name);
+		name_off = strpool__intern(cuda_respool_strs, name);
 
 		*d = (struct wcuda_device) {
 			.id = i,
@@ -308,7 +308,7 @@ static int handle_cupti_record(CUpti_Activity *rec)
 		if (!rec_within_session(start_ts, end_ts, run_ctx->sess_start_ts, run_ctx->sess_end_ts))
 			return -ENODATA;
 
-		int name_off = strset__add_str(cuda_respool_strs, r->name);
+		int name_off = strpool__intern(cuda_respool_strs, r->name);
 		struct wcuda_event e = {
 			.sz = sizeof(e),
 			.kind = WCK_CUDA_KERNEL,
