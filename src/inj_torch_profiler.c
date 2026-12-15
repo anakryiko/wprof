@@ -13,7 +13,6 @@
 #include "inj.h"
 #include "pytorch_data.h"
 #include "inj_strpool.h"
-#include "strcache.h"
 
 /* ==================== RecordFunction hooking ====================
  *
@@ -34,7 +33,6 @@ static FILE *torch_respool_dump;	/* resource pool (header + string pool), writte
 static struct strpool *torch_respool_strs;
 
 static bool torch_active;
-static pthread_mutex_t torch_lock;
 
 /* We define a wrapper struct that exactly matches the C++ layout */
 struct rf_callback_struct {
@@ -89,14 +87,6 @@ static bool rf_active;
 #define RF_OFF_FWD_THREAD_ID	0x130
 
 /*
- * Lock-free op-name interner (see strcache.h). RecordFunction fires on many
- * threads, so this keeps the common path -- an op name already interned -- off
- * torch_lock; only a name's first sighting takes the lock. Backed by
- * torch_respool_strs / torch_lock, wired up in pytorch_session_setup().
- */
-static struct strcache torch_name_cache;
-
-/*
  * RecordFunction start callback.
  *
  * C++ signature: std::unique_ptr<ObserverContext> (*)(const RecordFunction&)
@@ -121,13 +111,13 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 	u64 ts = ktime_now_ns();
 	u32 tid = inj_gettid();
 	const char *name = rf_name(record_fn);
-	u32 name_off = strcache_intern(&torch_name_cache, name);
+	int name_off = strpool__intern(torch_respool_strs, name);
 
 	struct wpytorch_event ev = {
 		.ts = ts,
 		.tid = tid,
 		.what = WPYTORCH_ENTRY,
-		.name_off = name_off,
+		.name_off = name_off < 0 ? 0 : name_off,
 	};
 
 	s64 seq = *(const s64 *)(record_fn + RF_OFF_SEQ_NR);
@@ -162,13 +152,13 @@ static void rf_end_cb(const void *record_fn, void *ctx)
 	u64 ts = ktime_now_ns();
 	u32 tid = inj_gettid();
 	const char *name = rf_name(record_fn);
-	u32 name_off = strcache_intern(&torch_name_cache, name);
+	int name_off = strpool__intern(torch_respool_strs, name);
 
 	struct wpytorch_event ev = {
 		.ts = ts,
 		.tid = tid,
 		.what = WPYTORCH_EXIT,
-		.name_off = name_off,
+		.name_off = name_off < 0 ? 0 : name_off,
 	};
 
 	int err = chunker_write(&torch_chunker, &ev, wpytorch_event_sz(&ev), ts);
@@ -525,8 +515,6 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 		goto cleanup;
 
 	torch_active = true;
-	pthread_mutex_init(&torch_lock, NULL);
-	strcache_init(&torch_name_cache, torch_respool_strs, &torch_lock);
 
 	/*
 	 * The event fd is tracked by chunker_init; track the resource pool too, before
@@ -562,9 +550,7 @@ int pytorch_session_finalize(void)
 		return 0;
 
 	rf_unregister();
-	strcache_reset(&torch_name_cache); /* safe: rf_unregister drained all in-flight callbacks */
 	torch_active = false;
-	pthread_mutex_destroy(&torch_lock);
 
 	/* finalize the headerless event stream: just flush and close */
 	chunker_finalize(&torch_chunker);
