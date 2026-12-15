@@ -23,7 +23,7 @@ struct strpool {
 	pthread_mutex_t lock;		/* serializes appends and index updates */
 	u32 len;			/* next free offset, chunk tail padding included */
 	u32 index_cnt;			/* used index slots */
-	u64 drop_cnt;			/* strings that were too long or didn't fit */
+	u64 drop_cnt;			/* strings that didn't fit */
 
 	/*
 	 * Open-addressing index of pool strings: a 64-byte aligned slot array, with
@@ -238,6 +238,15 @@ void strpool__free(struct strpool *pool)
 	free(pool);
 }
 
+static __attribute__((noinline)) int strpool_intern_trunc(struct strpool *pool, const char *s)
+{
+	char buf[STRPOOL_MAX_STR_LEN];
+
+	memcpy(buf, s, sizeof(buf) - 4);
+	memcpy(buf + sizeof(buf) - 4, "...", 4);
+	return strpool__intern(pool, buf);
+}
+
 int strpool__intern(struct strpool *pool, const char *s)
 {
 	uintptr_t index;
@@ -250,10 +259,8 @@ int strpool__intern(struct strpool *pool, const char *s)
 		return 0;
 
 	tag = strpool_hash(s, &len) >> 32;
-	if (len + 1 > STRPOOL_MAX_STR_LEN) {
-		__atomic_add_fetch(&pool->drop_cnt, 1, __ATOMIC_RELAXED);
-		return -E2BIG;
-	}
+	if (len + 1 > STRPOOL_MAX_STR_LEN)
+		return strpool_intern_trunc(pool, s);
 
 	index = __atomic_load_n(&pool->index, __ATOMIC_ACQUIRE);
 	slot = strpool_index_find(pool, index, s, len, tag, &pos);

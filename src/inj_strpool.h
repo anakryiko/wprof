@@ -28,8 +28,9 @@ struct strpool *strpool__new(size_t max_sz);
 void strpool__free(struct strpool *pool);
 
 /*
- * Add s to the pool, unless it's already there. Returns its offset, -E2BIG if
- * s is too long, or -ENOMEM if the pool is full. Failures are counted, see
+ * Add s to the pool, unless it's already there. Strings longer than
+ * STRPOOL_MAX_STR_LEN - 1 are cut short to end with "...". Returns its
+ * offset, or -ENOMEM if the pool is full. Failures are counted, see
  * strpool__drop_cnt().
  */
 int strpool__intern(struct strpool *pool, const char *s);
