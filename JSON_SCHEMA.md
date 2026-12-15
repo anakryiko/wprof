@@ -684,13 +684,13 @@ The counters cover on-CPU time only; `offcpu_dur` is excluded from them.
 These events are associated with the calling thread, like any other
 thread-level event.
 
-| Field      | Type   | Description                          |
-|------------|--------|--------------------------------------|
-| `task`     | task   | Thread making the CUDA API call      |
-| `dur`      | float  | Duration of the API call             |
-| `name`     | string | API function name                    |
+| Field      | Type   | Description                                                         |
+|------------|--------|---------------------------------------------------------------------|
+| `task`     | task   | Thread making the CUDA API call                                     |
+| `dur`      | float  | Duration of the API call                                            |
+| `name`     | string | API function name                                                   |
 | `corr_id`  | int    | Correlation ID (links to GPU events); zero if `-f cuda-bpf` is used |
-| `stack_id` | int    | *(optional)* Stack trace ID          |
+| `stack_id` | int    | *(optional)* Stack trace ID                                         |
 
 ```json
 {
