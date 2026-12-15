@@ -238,7 +238,7 @@ WPROF_HDRS := wprof.h utils.h env.h protobuf.h data.h emit.h json.h stacktrace.h
 	      wpb.h wrust.h injmgr.h wprof_query.h flightrec.h utrace_trigger.h
 WPROF_OBJS := $(patsubst %.c,$(OUTPUT)/%.o,$(WPROF_SRCS))
 
-WPROFINJ_SRCS := inj_lib.c inj_strset.c inj_strpool.c inj_hashmap.c inj_cupti.c inj_pytrace.c inj_torch_profiler.c
+WPROFINJ_SRCS := inj_lib.c inj_strpool.c inj_hashmap.c inj_cupti.c inj_pytrace.c inj_torch_profiler.c
 WPROFINJ_HDRS := inj_common.h inj.h inj_strpool.h wprof_cupti.h pytrace_data.h pytorch_data.h strcache.h
 WPROFINJ_OBJS := $(patsubst %.c,$(OUTPUT)/%.o,$(WPROFINJ_SRCS))
 
