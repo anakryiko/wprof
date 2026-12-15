@@ -10,6 +10,12 @@
 #include "inj_strpool.h"
 
 #define STRPOOL_CHUNK_SZ	(2UL * 1024 * 1024)
+/* smallest page size on supported architectures, larger page sizes are multiples of it */
+#define STRPOOL_MIN_PAGE_SZ	4096
+
+#define GOLDEN_RATIO_64		0x61C8864680B583EBULL
+#define ONE_BITS		0x0101010101010101ULL
+#define HIGH_BITS		0x8080808080808080ULL
 
 struct strpool {
 	size_t len;		/* next free offset, chunk tail padding included */
@@ -20,9 +26,77 @@ struct strpool {
 	char *chunks[];
 };
 
+static inline u64 get_unaligned_u64(const void *p)
+{
+	const struct { u64 v; } __attribute__((packed, may_alias)) *ptr = p;
+
+	return ptr->v;
+}
+
+static inline u64 rol64(u64 w, unsigned int s)
+{
+	return (w << s) | (w >> (64 - s));
+}
+
+/* fs/namei.c HASH_MIX(), 64-bit variant */
+#define HASH_MIX(x, y, a) \
+	(x ^= (a), y ^= x, x = rol64(x, 12), x += y, y = rol64(y, 45), y *= 9)
+
+/* murmur3 64-bit finalizer */
+static inline u64 fmix64(u64 k)
+{
+	k ^= k >> 33;
+	k *= 0xff51afd7ed558ccdULL;
+	k ^= k >> 33;
+	k *= 0xc4ceb9fe1a85ec53ULL;
+	k ^= k >> 33;
+	return k;
+}
+
+/* 8 bytes at p, without reading past the NUL, for loads that would cross a page */
+static u64 strpool_load_tail(const char *p)
+{
+	u64 a = 0;
+
+	for (int i = 0; i < 8 && p[i]; i++)
+		a |= (u64)(unsigned char)p[i] << (i * 8);
+	return a;
+}
+
+/*
+ * Word-at-a-time string hash, as in fs/namei.c hashlen_string(), which also
+ * returns the string length. Loads can go past the NUL, but never into the
+ * next page.
+ */
+static u64 strpool_hash(const char *s, size_t *len_out)
+{
+	size_t lim = STRPOOL_MIN_PAGE_SZ - ((uintptr_t)s & (STRPOOL_MIN_PAGE_SZ - 1));
+	u64 x = 0, y = 0, a, mask;
+	size_t len = 0;
+
+	for (;;) {
+		if (len + 8 <= lim) {
+			a = get_unaligned_u64(s + len);
+		} else {
+			a = strpool_load_tail(s + len);
+			lim += STRPOOL_MIN_PAGE_SZ;
+		}
+		mask = (a - ONE_BITS) & ~a & HIGH_BITS;
+		if (mask)
+			break;
+		HASH_MIX(x, y, a);
+		len += 8;
+	}
+	x ^= a & (((mask - 1) & ~mask) >> 7);
+	*len_out = len + (__builtin_ctzll(mask) >> 3);
+	return fmix64(y ^ x * GOLDEN_RATIO_64);
+}
+
 static size_t strpool_hash_fn(long key, void *ctx)
 {
-	return str_hash((const char *)key);
+	size_t len;
+
+	return strpool_hash((const char *)key, &len);
 }
 
 static bool strpool_equal_fn(long key1, long key2, void *ctx)
