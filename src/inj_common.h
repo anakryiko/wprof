@@ -110,15 +110,18 @@ struct inj_run_ctx {
 	long cupti_ignore_cnt;		/* ignored records */
 	long cupti_data_sz;		/* total data size, bytes */
 	long cupti_buf_cnt;		/* buffers passed to recording callback */
+	long cupti_str_drop_cnt;	/* strings too long or not fitting into the string pool */
 
 	/* pytrace stats */
 	long pytrace_event_cnt;		/* captured events */
 	long pytrace_byte_sz;		/* captured event bytes */
 	long pytrace_code_cache_cnt;	/* unique code objects cached */
+	long pytrace_str_drop_cnt;	/* strings too long or not fitting into the string pool */
 
 	/* pytorch (RecordFunction) stats */
 	long pytorch_event_cnt;		/* captured events */
 	long pytorch_byte_sz;		/* captured event bytes */
+	long pytorch_str_drop_cnt;	/* strings too long or not fitting into the string pool */
 };
 
 /*

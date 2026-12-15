@@ -340,6 +340,7 @@ static int stat_elem_cnt(enum wprof_stat_id id, int rb_cnt, int cpu_cnt,
 	case WSTAT_CUDA_IGNORE_CNT:
 	case WSTAT_CUDA_BUF_CNT:
 	case WSTAT_CUDA_DATA_SZ:
+	case WSTAT_CUDA_STR_DROP_CNT:
 		return 1 + cuda_cnt;
 	/* per-pytrace tracee */
 	case WSTAT_PYTRACE_NAME:
@@ -349,6 +350,8 @@ static int stat_elem_cnt(enum wprof_stat_id id, int rb_cnt, int cpu_cnt,
 	case WSTAT_PYTORCH_EVENT_CNT:
 	case WSTAT_PYTRACE_DATA_SZ:
 	case WSTAT_PYTORCH_DATA_SZ:
+	case WSTAT_PYTRACE_STR_DROP_CNT:
+	case WSTAT_PYTORCH_STR_DROP_CNT:
 		return 1 + py_cnt;
 	/* per-PMU (real counters only); index 0 is global/unused */
 	case WSTAT_PMU_ACTIVE_FRAC:
@@ -533,6 +536,7 @@ skip_bpf_stats:
 	u64 *cuda_ignore_cnt = wstats(s, WSTAT_CUDA_IGNORE_CNT, NULL);
 	u64 *cuda_buf_cnt = wstats(s, WSTAT_CUDA_BUF_CNT, NULL);
 	u64 *cuda_data_sz = wstats(s, WSTAT_CUDA_DATA_SZ, NULL);
+	u64 *cuda_str_drop_cnt = wstats(s, WSTAT_CUDA_STR_DROP_CNT, NULL);
 
 	int ci = 0;
 	for (int i = 0; i < env.injectee_cnt; i++) {
@@ -556,6 +560,7 @@ skip_bpf_stats:
 		cuda_ignore_cnt[1 + ci] = inj->ctx->cupti_ignore_cnt;
 		cuda_buf_cnt[1 + ci] = inj->ctx->cupti_buf_cnt;
 		cuda_data_sz[1 + ci] = inj->ctx->cupti_data_sz;
+		cuda_str_drop_cnt[1 + ci] = inj->ctx->cupti_str_drop_cnt;
 
 		/* global */
 		cuda_rec_cnt[0] += inj->ctx->cupti_rec_cnt;
@@ -564,6 +569,7 @@ skip_bpf_stats:
 		cuda_ignore_cnt[0] += inj->ctx->cupti_ignore_cnt;
 		cuda_buf_cnt[0] += inj->ctx->cupti_buf_cnt;
 		cuda_data_sz[0] += inj->ctx->cupti_data_sz;
+		cuda_str_drop_cnt[0] += inj->ctx->cupti_str_drop_cnt;
 
 		ci++;
 	}
@@ -576,6 +582,8 @@ skip_bpf_stats:
 	u64 *pytorch_event_cnt = wstats(s, WSTAT_PYTORCH_EVENT_CNT, NULL);
 	u64 *pytrace_data_sz = wstats(s, WSTAT_PYTRACE_DATA_SZ, NULL);
 	u64 *pytorch_data_sz = wstats(s, WSTAT_PYTORCH_DATA_SZ, NULL);
+	u64 *pytrace_str_drop_cnt = wstats(s, WSTAT_PYTRACE_STR_DROP_CNT, NULL);
+	u64 *pytorch_str_drop_cnt = wstats(s, WSTAT_PYTORCH_STR_DROP_CNT, NULL);
 
 	int pi = 0;
 	for (int i = 0; i < env.injectee_cnt; i++) {
@@ -598,6 +606,8 @@ skip_bpf_stats:
 		pytorch_event_cnt[1 + pi] = inj->ctx->pytorch_event_cnt;
 		pytrace_data_sz[1 + pi] = inj->ctx->pytrace_byte_sz;
 		pytorch_data_sz[1 + pi] = inj->ctx->pytorch_byte_sz;
+		pytrace_str_drop_cnt[1 + pi] = inj->ctx->pytrace_str_drop_cnt;
+		pytorch_str_drop_cnt[1 + pi] = inj->ctx->pytorch_str_drop_cnt;
 
 		/* global */
 		pytrace_event_cnt[0] += inj->ctx->pytrace_event_cnt;
@@ -605,6 +615,8 @@ skip_bpf_stats:
 		pytorch_event_cnt[0] += inj->ctx->pytorch_event_cnt;
 		pytrace_data_sz[0] += inj->ctx->pytrace_byte_sz;
 		pytorch_data_sz[0] += inj->ctx->pytorch_byte_sz;
+		pytrace_str_drop_cnt[0] += inj->ctx->pytrace_str_drop_cnt;
+		pytorch_str_drop_cnt[0] += inj->ctx->pytorch_str_drop_cnt;
 
 		pi++;
 	}
