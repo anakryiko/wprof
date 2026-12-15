@@ -8,21 +8,20 @@
 #include <string.h>
 
 #include "wprof_types.h"
-#include "strset.h"
+#include "inj_strpool.h"
 
 /*
- * strcache: a lock-free read cache in front of a strset.
+ * strcache: a lock-free read cache in front of a strpool.
  *
- * Interning a string through a strset needs a lock -- strset is not thread-safe,
- * and even strset__find_str() mutates its buffer. For a read-mostly, write-once
- * set of strings interned from many threads (e.g. PyTorch RecordFunction op
- * names, observed on every autograd/interop thread) that lock serializes every
- * event. strcache fronts the strset with a fixed, append-only, open-addressing
- * table whose reads are lock-free: hash the string, probe a bounded number of
- * slots with acquire loads, compare. A previously-seen string (the common case)
- * returns its offset with no lock; only a string's first sighting falls to the
- * slow path, which interns it under the caller's lock and publishes the entry
- * with a release store.
+ * Interning a string through a strpool needs a lock -- strpool is not thread-safe.
+ * For a read-mostly, write-once set of strings interned from many threads (e.g.
+ * PyTorch RecordFunction op names, observed on every autograd/interop thread) that
+ * lock serializes every event. strcache fronts the strpool with a fixed,
+ * append-only, open-addressing table whose reads are lock-free: hash the string,
+ * probe a bounded number of slots with acquire loads, compare. A previously-seen
+ * string (the common case) returns its offset with no lock; only a string's first
+ * sighting falls to the slow path, which interns it under the caller's lock and
+ * publishes the entry with a release store.
  *
  * Sized for the *hot* set, not the whole vocabulary. Real workloads show a small
  * set of frequent names plus a high-cardinality tail of near-unique names (op
@@ -41,23 +40,23 @@
 
 struct strcache_entry {
 	u64 hash;	/* full name hash; the primary quick-reject within a probe chain */
-	u32 off;	/* offset within set */
+	u32 off;	/* offset within pool */
 	u32 len;	/* strlen(str); fills the tail padding and keeps the verify a safe memcmp */
 	char str[];	/* NUL-terminated copy (the interned source may be transient) */
 };
 
 struct strcache {
-	struct strset *set;		/* backing store; offsets are into this */
-	pthread_mutex_t *lock;		/* serializes cold inserts into set */
+	struct strpool *pool;		/* backing store; offsets are into this */
+	pthread_mutex_t *lock;		/* serializes cold inserts into pool */
 	int count;			/* cached entries (touched only under lock) */
 	struct strcache_entry *slots[STRCACHE_CAP]; /* published/read atomically */
 };
 
-/* Initialize an empty cache fronting `set`, serializing cold inserts with `lock`. */
-static inline void strcache_init(struct strcache *cache, struct strset *set, pthread_mutex_t *lock)
+/* Initialize an empty cache fronting `pool`, serializing cold inserts with `lock`. */
+static inline void strcache_init(struct strcache *cache, struct strpool *pool, pthread_mutex_t *lock)
 {
 	memset(cache, 0, sizeof(*cache));
-	cache->set = set;
+	cache->pool = pool;
 	cache->lock = lock;
 }
 
@@ -107,7 +106,7 @@ static inline void strcache_insert(struct strcache *cache, const char *str, u32 
 	/* probe window full: leave uncached (still correct, just stays on the lock) */
 }
 
-/* Intern str into cache->set, returning its offset; lock-free on the warm path. */
+/* Intern str into cache->pool, returning its offset; lock-free on the warm path. */
 static inline u32 strcache_intern(struct strcache *cache, const char *str)
 {
 	u32 len;
@@ -124,11 +123,12 @@ static inline u32 strcache_intern(struct strcache *cache, const char *str)
 	}
 
 	/*
-	 * cold: intern under the lock. strset__add_str returns < 0 only when the
-	 * strset is full -- record offset 0 (the "" sentinel), not a garbage offset.
+	 * cold: intern under the lock. strpool__intern returns < 0 when str is too
+	 * long or the pool is full -- record offset 0 (the "" sentinel), not a garbage
+	 * offset.
 	 */
 	pthread_mutex_lock(cache->lock);
-	int off = strset__add_str(cache->set, str);
+	int off = strpool__intern(cache->pool, str);
 	strcache_insert(cache, str, len, h, off < 0 ? 0 : off);
 	pthread_mutex_unlock(cache->lock);
 	return off < 0 ? 0 : off;

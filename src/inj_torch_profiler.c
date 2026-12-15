@@ -12,7 +12,7 @@
 
 #include "inj.h"
 #include "pytorch_data.h"
-#include "strset.h"
+#include "inj_strpool.h"
 #include "strcache.h"
 
 /* ==================== RecordFunction hooking ====================
@@ -31,7 +31,7 @@
 
 static struct chunker torch_chunker;	/* headerless event stream */
 static FILE *torch_respool_dump;	/* resource pool (header + string pool), written at finalize */
-static struct strset *torch_respool_strs;
+static struct strpool *torch_respool_strs;
 
 static bool torch_active;
 static pthread_mutex_t torch_lock;
@@ -502,9 +502,9 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 		return -ENOENT;
 	}
 
-	torch_respool_strs = strset__new(TORCH_DUMP_MAX_STRS_SZ, "", 1);
+	torch_respool_strs = strpool__new(TORCH_DUMP_MAX_STRS_SZ);
 	if (!torch_respool_strs) {
-		elog("Failed to create PyTorch string set\n");
+		elog("Failed to create PyTorch string pool\n");
 		err = -ENOMEM;
 		goto cleanup;
 	}
@@ -541,7 +541,7 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 
 cleanup:
 	torch_active = false;
-	strset__free(torch_respool_strs);
+	strpool__free(torch_respool_strs);
 	torch_respool_strs = NULL;
 	chunker_finalize(&torch_chunker);		/* closes and untracks the event stream */
 	if (torch_respool_dump) {
@@ -570,16 +570,14 @@ int pytorch_session_finalize(void)
 	chunker_finalize(&torch_chunker);
 	run_ctx->pytorch_event_cnt = torch_chunker.total_event_cnt;
 	run_ctx->pytorch_byte_sz = torch_chunker.total_byte_sz;
+	run_ctx->pytorch_str_drop_cnt = strpool__drop_cnt(torch_respool_strs);
 
 	/* write the resource pool: header followed by the string pool */
-	const char *strs = strset__data(torch_respool_strs);
-	size_t strs_sz = strset__data_size(torch_respool_strs);
-
 	struct wpytorch_data_hdr hdr;
 	init_wpytorch_header(&hdr);
 	hdr.sess_start_ns = run_ctx->sess_start_ts;
 	hdr.sess_end_ns = run_ctx->sess_end_ts;
-	hdr.strs_sz = strs_sz;
+	hdr.strs_sz = strpool__size(torch_respool_strs);
 
 	inj_untrack_dump_fd(fileno(torch_respool_dump));
 
@@ -589,8 +587,8 @@ int pytorch_session_finalize(void)
 		return err;
 	}
 
-	if (fwrite(strs, 1, strs_sz, torch_respool_dump) != strs_sz) {
-		err = -errno;
+	err = strpool__write(torch_respool_strs, torch_respool_dump);
+	if (err) {
 		elog("Failed to write strings to PyTorch resource pool: %d\n", err);
 		return err;
 	}
@@ -601,9 +599,9 @@ int pytorch_session_finalize(void)
 	torch_respool_dump = NULL;
 
 	vlog("PyTorch profiler finalized: %llu events, %zu string bytes\n",
-	     torch_chunker.total_event_cnt, strs_sz);
+	     torch_chunker.total_event_cnt, strpool__size(torch_respool_strs));
 
-	strset__free(torch_respool_strs);
+	strpool__free(torch_respool_strs);
 	torch_respool_strs = NULL;
 
 	return 0;
