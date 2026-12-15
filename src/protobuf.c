@@ -204,7 +204,7 @@ int cuda_overhead_kind_compact(u32 raw_overhead_kind)
 /*
  * PROTOBUF UTILS
  */
-static const char *pb_static_strs[] = {
+static const char *pb_cat_strs[] = {
 	[IID_CAT_ONCPU] = "ONCPU",
 	[IID_CAT_OFFCPU] = "OFFCPU",
 	[IID_CAT_HARDIRQ] = "HARDIRQ",
@@ -254,7 +254,9 @@ static const char *pb_static_strs[] = {
 	[IID_CAT_UTRACE] = "UTRACE",
 	[IID_CAT_TIMER_CALLSTACK] = "TIMER_CALLSTACK",
 	[IID_CAT_PMU_EVENT] = "PMU",
+};
 
+static const char *pb_name_strs[] = {
 	[IID_NAME_TIMER] = "TIMER",
 	[IID_NAME_EXEC] = "EXEC",
 	[IID_NAME_EXIT] = "EXIT",
@@ -333,7 +335,9 @@ static const char *pb_static_strs[] = {
 	[IID_NAME_CUDA_OVERHEAD + CUDA_OVERHEAD_COMMAND_BUFFER_FULL] = "overhead:command_buffer_full",
 	[IID_NAME_CUDA_OVERHEAD + CUDA_OVERHEAD_ACTIVITY_BUFFER_REQUEST] = "overhead:activity_buffer_request",
 	[IID_NAME_CUDA_OVERHEAD + CUDA_OVERHEAD_UVM_ACTIVITY_INIT] = "overhead:uvm_activity_init",
+};
 
+static const char *pb_annk_strs[] = {
 	[IID_ANNK_CPU] = "cpu",
 	[IID_ANNK_NUMA_NODE] = "numa_node",
 	[IID_ANNK_SWITCH_TO] = "switch_to",
@@ -419,7 +423,9 @@ static const char *pb_static_strs[] = {
 	[IID_ANNK_PYTRACE_FILE] = "file",
 	[IID_ANNK_PYTRACE_LINENO] = "lineno",
 	[IID_ANNK_SAMPLE_PERIOD] = "sample_period",
+};
 
+static const char *pb_annv_strs[] = {
 	[IID_ANNV_SOFTIRQ_ACTION + HI_SOFTIRQ] = "hi",
 	[IID_ANNV_SOFTIRQ_ACTION + TIMER_SOFTIRQ] = "timer",
 	[IID_ANNV_SOFTIRQ_ACTION + NET_TX_SOFTIRQ] = "net-tx",
@@ -505,14 +511,28 @@ static const char *pb_static_strs[] = {
 	[IID_ANNV_OFFCPU_STATE + WTRS_UNKNOWN] = "unknown",
 };
 
-const char *pb_static_str(enum pb_static_iid iid)
+static const struct pb_static_table {
+	const char **strs;
+	int cnt;
+	int end_iid;
+	const char *desc;
+} pb_static_tables[] = {
+	[PB_STR_CAT] = { pb_cat_strs, ARRAY_SIZE(pb_cat_strs), CAT_END_IID, "category" },
+	[PB_STR_NAME] = { pb_name_strs, ARRAY_SIZE(pb_name_strs), NAME_END_IID, "event_name" },
+	[PB_STR_ANNK] = { pb_annk_strs, ARRAY_SIZE(pb_annk_strs), ANNK_END_IID, "ann_name" },
+	[PB_STR_ANNV] = { pb_annv_strs, ARRAY_SIZE(pb_annv_strs), ANNV_END_IID, "ann_value" },
+};
+
+const char *pb_static_str(enum pb_str_table table, int iid)
 {
-	if (iid < 0 || iid >= ARRAY_SIZE(pb_static_strs) || !pb_static_strs[iid]) {
-		eprintf("Missing string value mapping for IID #%d!\n", iid);
+	const struct pb_static_table *t = &pb_static_tables[table];
+
+	if (iid < 0 || iid >= t->cnt || !t->strs[iid]) {
+		eprintf("Missing %s string value mapping for IID #%d!\n", t->desc, iid);
 		exit(1);
 	}
 
-	return pb_static_strs[iid];
+	return t->strs[iid];
 }
 
 void ids_reset(struct pb_id_set *ids)
@@ -791,11 +811,11 @@ static void emit_metadata(struct wpb_writer *writer, struct wprof_data_hdr *hdr)
 	free(attrs);
 }
 
-static void wpb_fill_static_interns(struct wpb_intern *interns, int start_id, int end_id)
+static void wpb_fill_static_interns(struct wpb_intern *interns, enum pb_str_table table)
 {
-	for (int id = start_id; id < end_id; id++) {
-		const char *s = pb_static_str(id);
-		interns[id - start_id] = (struct wpb_intern) {
+	for (int id = 1; id < pb_static_tables[table].end_iid; id++) {
+		const char *s = pb_static_str(table, id);
+		interns[id - 1] = (struct wpb_intern) {
 			.iid = id,
 			.s = s,
 			.len = strlen(s),
@@ -817,10 +837,10 @@ int init_pb_trace(struct wpb_writer *writer, struct wprof_data_hdr *hdr)
 	struct wpb_intern ann_names[ANNK_END_IID - ANNK_START_IID];
 	struct wpb_intern ann_values[ANNV_END_IID - ANNV_START_IID];
 
-	wpb_fill_static_interns(cats, CAT_START_IID, CAT_END_IID);
-	wpb_fill_static_interns(names, NAME_START_IID, NAME_END_IID);
-	wpb_fill_static_interns(ann_names, ANNK_START_IID, ANNK_END_IID);
-	wpb_fill_static_interns(ann_values, ANNV_START_IID, ANNV_END_IID);
+	wpb_fill_static_interns(cats, PB_STR_CAT);
+	wpb_fill_static_interns(names, PB_STR_NAME);
+	wpb_fill_static_interns(ann_names, PB_STR_ANNK);
+	wpb_fill_static_interns(ann_values, PB_STR_ANNV);
 
 	struct wpb_interned_data start_data = {
 		.event_categories = { .entries = cats, .cnt = ARRAY_SIZE(cats) },
@@ -831,16 +851,12 @@ int init_pb_trace(struct wpb_writer *writer, struct wprof_data_hdr *hdr)
 	wpb_emit_trace_start(writer, session_track_uuid(), &start_data);
 
 	if (env.pb_debug_interns) {
-		struct { const char *name; int start, end; } ranges[] = {
-			{"category", CAT_START_IID, CAT_END_IID},
-			{"event_name", NAME_START_IID, NAME_END_IID},
-			{"ann_name", ANNK_START_IID, ANNK_END_IID},
-			{"ann_value", ANNV_START_IID, ANNV_END_IID},
-		};
+		for (int k = 0; k < NR_PB_STR_TABLES; k++) {
+			const struct pb_static_table *t = &pb_static_tables[k];
 
-		for (int k = 0; k < ARRAY_SIZE(ranges); k++)
-			for (int i = ranges[k].start; i < ranges[k].end; i++)
-				eprintf("% 3d: %-20s [%s]\n", i, pb_static_strs[i] ?: "??????", ranges[k].name);
+			for (int i = 1; i < t->end_iid; i++)
+				eprintf("% 3d: %-20s [%s]\n", i, t->strs[i] ?: "??????", t->desc);
+		}
 	}
 
 	return 0;

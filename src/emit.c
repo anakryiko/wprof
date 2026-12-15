@@ -81,7 +81,7 @@ static pb_iid task_state_ann_iid(enum wprof_task_run_state state)
 
 static const char *task_state_str(enum wprof_task_run_state state)
 {
-	return pb_static_str(task_state_ann_iid(state));
+	return pb_static_str(PB_STR_ANNV, task_state_ann_iid(state));
 }
 
 /* Match the state normalization performed by Linux's sched_switch tracepoint. */
@@ -635,7 +635,7 @@ static void __emit_kv_str(struct pb_str key, struct pb_str value)
 	anns_add_str(&em.anns, key.iid, key.s, value.iid, value.s);
 }
 
-#define emit_kv_str(key, value) __emit_kv_str(__pb_str((key)), __pb_str((value)))
+#define emit_kv_str(key, value) __emit_kv_str(__pb_annk((key)), __pb_annv((value)))
 
 __unused
 __attribute__((format(printf, 2, 3)))
@@ -656,7 +656,7 @@ static void __emit_kv_int(struct pb_str key, int64_t value)
 	anns_add_int(&em.anns, key.iid, key.s, value);
 }
 
-#define emit_kv_int(key, value) __emit_kv_int(__pb_str((key)), (value))
+#define emit_kv_int(key, value) __emit_kv_int(__pb_annk((key)), (value))
 
 __unused
 static void __emit_kv_bool(struct pb_str key, bool value)
@@ -664,7 +664,7 @@ static void __emit_kv_bool(struct pb_str key, bool value)
 	anns_add_bool(&em.anns, key.iid, key.s, value);
 }
 
-#define emit_kv_bool(key, value) __emit_kv_bool(__pb_str((key)), (value))
+#define emit_kv_bool(key, value) __emit_kv_bool(__pb_annk((key)), (value))
 
 __unused
 static void __emit_kv_float(struct pb_str key, const char *fmt, double value)
@@ -672,7 +672,7 @@ static void __emit_kv_float(struct pb_str key, const char *fmt, double value)
 	anns_add_double(&em.anns, key.iid, key.s, value);
 }
 
-#define emit_kv_float(key, fmt, value) __emit_kv_float(__pb_str((key)), (fmt), (value))
+#define emit_kv_float(key, fmt, value) __emit_kv_float(__pb_annk((key)), (fmt), (value))
 
 /*
  * Flow ids are global within a trace, so each flow kind is scoped by a tag in
@@ -1119,7 +1119,7 @@ static struct emit_rec emit_instant_pre(u64 track_uuid, u64 ts,
 
 #define emit_instant(track, ts, name, cat)							\
 	for (struct emit_rec ___r __cleanup(emit_cleanup) =					\
-	     emit_instant_pre(track, ts, __pb_str(name), __pb_str(cat), 0);			\
+	     emit_instant_pre(track, ts, __pb_name(name), __pb_cat(cat), 0);			\
 	     !___r.done; ___r.done = true)
 
 __unused
@@ -1150,25 +1150,33 @@ static struct emit_rec emit_slice_point_pre(u64 track_uuid, u64 ts,
 
 
 static inline struct pb_str __pb_str_literal(const char *str) { return iid_str(0, str); }
-static inline struct pb_str __pb_str_iid(enum pb_static_iid iid) { return iid_str(iid, pb_static_str(iid)); }
+static inline struct pb_str __pb_cat_iid(int iid) { return iid_str(iid, pb_static_str(PB_STR_CAT, iid)); }
+static inline struct pb_str __pb_name_iid(int iid) { return iid_str(iid, pb_static_str(PB_STR_NAME, iid)); }
+static inline struct pb_str __pb_annk_iid(int iid) { return iid_str(iid, pb_static_str(PB_STR_ANNK, iid)); }
+static inline struct pb_str __pb_annv_iid(int iid) { return iid_str(iid, pb_static_str(PB_STR_ANNV, iid)); }
 static inline struct pb_str __pb_str_iidstr(struct pb_str str) { return str; }
 
-#define __pb_str(arg) _Generic((arg),								\
+#define __pb_str(arg, iid_fn) _Generic((arg),							\
 	const char *: __pb_str_literal,								\
 	char *: __pb_str_literal,								\
-	int: __pb_str_iid,									\
-	unsigned int: __pb_str_iid,								\
+	int: iid_fn,										\
+	unsigned int: iid_fn,									\
 	struct pb_str: __pb_str_iidstr								\
 )((arg))
 
+#define __pb_cat(arg) __pb_str(arg, __pb_cat_iid)
+#define __pb_name(arg) __pb_str(arg, __pb_name_iid)
+#define __pb_annk(arg) __pb_str(arg, __pb_annk_iid)
+#define __pb_annv(arg) __pb_str(arg, __pb_annv_iid)
+
 #define emit_slice_begin(track, ts, name, cat)							\
 	for (struct emit_rec ___r __cleanup(emit_cleanup) =					\
-	     emit_slice_point_pre(track, ts, __pb_str(name), __pb_str(cat), EM_START);		\
+	     emit_slice_point_pre(track, ts, __pb_name(name), __pb_cat(cat), EM_START);		\
 	     !___r.done; ___r.done = true)
 
 #define emit_slice_end(track, ts, name, cat)							\
 	for (struct emit_rec ___r __cleanup(emit_cleanup) =					\
-	     emit_slice_point_pre(track, ts, __pb_str(name), __pb_str(cat), EM_END);		\
+	     emit_slice_point_pre(track, ts, __pb_name(name), __pb_cat(cat), EM_END);		\
 	     !___r.done; ___r.done = true)
 
 
@@ -3534,7 +3542,8 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 		bool closes = rs->req.last_event == REQ_BEGIN;
 		bool latency_known = e->req.req_ts != 0;
 		double latency_us = (e->ts - e->req.req_ts) / 1000.0;
-		enum pb_static_iid cat, name;
+		enum pb_cat_iid cat;
+		enum pb_name_iid name;
 
 		switch (e->req.req_event) {
 		case REQ_REPLY:
@@ -4105,7 +4114,7 @@ static void emit_cuda_device_props(struct wprof_data_hdr *hdr, u64 track_uuid, i
 		emit_kv_str("name", name);
 		emit_kv_str("uuid", uuid_str(d->uuid));
 		emit_kv_str("pci_bus_id", cuda_pci_bus_id_str(d));
-		emit_kv_fmt(__pb_str("compute_capability"), "%u.%u", d->compute_major, d->compute_minor);
+		emit_kv_fmt(__pb_annk("compute_capability"), "%u.%u", d->compute_major, d->compute_minor);
 		emit_kv_int("total_mem", d->total_mem);
 		emit_kv_int("num_sms", d->num_sms);
 		emit_kv_int("warp_size", d->warp_size);
