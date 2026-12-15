@@ -17,7 +17,7 @@
  * back to back (padding included) gives a flat buffer of NUL-terminated strings
  * indexed by the same offsets. Offset 0 is always the empty string.
  *
- * Not thread-safe: callers serialize strpool__intern().
+ * strpool__intern() is thread-safe, and lock-free for strings already in the pool.
  */
 
 #define STRPOOL_MAX_STR_LEN	8192	/* including the terminating NUL */
