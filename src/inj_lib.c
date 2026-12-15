@@ -1237,8 +1237,9 @@ static void inj_atexit(void)
  * worker thread, which is not inherited across fork, so the destructor's
  * stop_worker_thread() no-ops instead of signaling the parent's worker through
  * the shared eventfd or hanging on the clone futex. Only async-signal-safe
- * operations are allowed here. (A child can still inherit torch_lock held and
- * deadlock on its first RecordFunction op -- child-only, no parent corruption.)
+ * operations are allowed here. (A child can still inherit the PyTorch string
+ * pool lock held and deadlock on its first RecordFunction op -- child-only, no
+ * parent corruption.)
  */
 static void inj_atfork_child(void)
 {
