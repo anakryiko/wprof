@@ -2360,11 +2360,6 @@ int main(int argc, char **argv)
 	workers = calloc(worker_cnt, sizeof(*workers));
 	for (int i = 0; i < worker_cnt; i++)
 		workers[i].worker_id = i;
-	workers[0].name_iids = (struct str_iid_domain) {
-		.str_iids = hashmap__new(str_hash_fn, str_equal_fn, NULL),
-		.next_str_iid = IID_FIXED_LAST_ID,
-		.domain_desc = "dynamic",
-	};
 
 	if (env.replay) {
 		/* nv-smi PID discovery needs a live nvidia-smi; numeric -p/-P still work in replay */

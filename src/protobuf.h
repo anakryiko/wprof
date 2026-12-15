@@ -354,10 +354,6 @@ enum pb_annv_iid {
 	ANNV_END_IID,
 };
 
-/* runtime-interned strings go into every table, so their iids start past all fixed ones */
-#define __IID_MAX(a, b) ((int)(a) > (int)(b) ? (int)(a) : (int)(b))
-enum { IID_FIXED_LAST_ID = __IID_MAX(__IID_MAX(CAT_END_IID, NAME_END_IID), __IID_MAX(ANNK_END_IID, ANNV_END_IID)) };
-
 const char *pb_static_str(enum pb_str_table table, int iid);
 
 int wpb_stream_write(void *ctx, const uint8_t *buf, size_t count);
@@ -477,6 +473,8 @@ struct str_iid_domain {
 	struct hashmap *str_iids;
 	int next_str_iid;
 	const char *domain_desc;
+	/* newly interned strings, not yet emitted as interned data */
+	struct pb_str_iids pending;
 };
 
 struct stack_trace_iids {
