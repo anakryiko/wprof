@@ -201,6 +201,14 @@ enum wprof_stat_id {
 	WSTAT_SCRATCH_OVERFLOWS,
 	WSTAT_UTRACE_DROPS,
 
+	/*
+	 * Injectee string pool drops, appended for compat. Per-tracee: CUDA one like
+	 * the CUDA stats above, PyTrace/PyTorch ones like the PyTrace stats above.
+	 */
+	WSTAT_CUDA_STR_DROP_CNT,
+	WSTAT_PYTRACE_STR_DROP_CNT,
+	WSTAT_PYTORCH_STR_DROP_CNT,
+
 	__WSTAT_CNT,
 };
 

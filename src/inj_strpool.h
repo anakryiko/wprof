@@ -29,12 +29,14 @@ void strpool__free(struct strpool *pool);
 
 /*
  * Add s to the pool, unless it's already there. Returns its offset, -E2BIG if
- * s is too long, or -ENOMEM if the pool is full.
+ * s is too long, or -ENOMEM if the pool is full. Failures are counted, see
+ * strpool__drop_cnt().
  */
 int strpool__intern(struct strpool *pool, const char *s);
 
 const char *strpool__str(const struct strpool *pool, u32 off);
 size_t strpool__size(const struct strpool *pool);
+u64 strpool__drop_cnt(const struct strpool *pool);
 int strpool__write(const struct strpool *pool, FILE *f);
 
 #endif /* __INJ_STRPOOL_H_ */

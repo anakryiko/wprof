@@ -577,6 +577,9 @@ skip_rusage:
 		u64 err_cnt = wstat(s, WSTAT_CUDA_ERR_CNT, 1 + i);
 		if (drop_cnt + err_cnt > 0)
 			eprintf("!!! CUDA %s: %llu records dropped, %llu errors.\n", name, drop_cnt, err_cnt);
+		u64 str_drop_cnt = wstat(s, WSTAT_CUDA_STR_DROP_CNT, 1 + i);
+		if (str_drop_cnt > 0)
+			eprintf("!!! CUDA %s: %llu strings dropped.\n", name, str_drop_cnt);
 		if (env.verbose || env.emit_stats) {
 			eprintf("CUDA %s: %llu records (%llu ignored), %llu buffers, %.3lfMBs.\n",
 				name,
@@ -595,6 +598,12 @@ skip_rusage:
 			eprintf("!!! Python %s encountered problem. Last state: %s\n", name, injectee_state_str(state));
 			continue;
 		}
+		u64 pytorch_str_drop_cnt = wstat(s, WSTAT_PYTORCH_STR_DROP_CNT, 1 + i);
+		if (pytorch_str_drop_cnt > 0)
+			eprintf("!!! PyTorch %s: %llu strings dropped.\n", name, pytorch_str_drop_cnt);
+		u64 pytrace_str_drop_cnt = wstat(s, WSTAT_PYTRACE_STR_DROP_CNT, 1 + i);
+		if (pytrace_str_drop_cnt > 0)
+			eprintf("!!! PyTrace %s: %llu strings dropped.\n", name, pytrace_str_drop_cnt);
 		if (env.verbose || env.emit_stats) {
 			if (env.capture_pytorch == TRUE)
 				eprintf("PyTorch %s: %llu events, %.3lfMBs.\n", name,

@@ -15,6 +15,7 @@ struct strpool {
 	size_t len;		/* next free offset, chunk tail padding included */
 	u32 chunk_cnt;		/* allocated chunks */
 	u32 max_chunks;
+	u64 drop_cnt;		/* strings that were too long or didn't fit */
 	struct hashmap *index;	/* pool string address -> offset */
 	char *chunks[];
 };
@@ -106,15 +107,21 @@ int strpool__intern(struct strpool *pool, const char *s)
 {
 	long off;
 	size_t len;
+	int ret;
 
 	if (hashmap__find(pool->index, (long)s, &off))
 		return off;
 
 	len = strlen(s);
-	if (len + 1 > STRPOOL_MAX_STR_LEN)
+	if (len + 1 > STRPOOL_MAX_STR_LEN) {
+		pool->drop_cnt++;
 		return -E2BIG;
+	}
 
-	return strpool_append(pool, s, len);
+	ret = strpool_append(pool, s, len);
+	if (ret < 0)
+		pool->drop_cnt++;
+	return ret;
 }
 
 const char *strpool__str(const struct strpool *pool, u32 off)
@@ -125,6 +132,11 @@ const char *strpool__str(const struct strpool *pool, u32 off)
 size_t strpool__size(const struct strpool *pool)
 {
 	return pool->len;
+}
+
+u64 strpool__drop_cnt(const struct strpool *pool)
+{
+	return pool->drop_cnt;
 }
 
 int strpool__write(const struct strpool *pool, FILE *f)
