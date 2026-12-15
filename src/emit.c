@@ -6125,7 +6125,7 @@ int emit_trace(struct worker_state *w)
 		emit_track_descr_explicit(TRACK_UUID_SESSION, 0, " SESSION", TKS_SESSION);
 		if (env.capture_requests)
 			emit_track_descr(TRACK_UUID_REQUESTS, TRACK_UUID_SESSION, "REQUESTS", TKS_REQUESTS);
-		if (env.capture_cuda == TRUE || env.capture_cuda_bpf == TRUE)
+		if (env.capture_cuda == TRUE)
 			emit_track_descr_explicit(TRACK_UUID_CUDA, TRACK_UUID_SESSION, "CUDA", TKS_CUDA);
 
 		if (env.requested_stack_traces) {
