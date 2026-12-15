@@ -74,6 +74,11 @@ struct wpb_intern {
 	size_t len;
 };
 
+struct wpb_intern_set {
+	const struct wpb_intern *entries;
+	size_t cnt;
+};
+
 struct wpb_track_event {
 	uint64_t ts;
 	uint32_t trusted_packet_sequence_id;
@@ -86,19 +91,15 @@ struct wpb_track_event {
 	size_t annot_cnt;
 	const uint64_t *flow_ids;
 	size_t flow_cnt;
-	const struct wpb_intern *interns;
-	size_t intern_cnt;
+	struct wpb_intern_set event_names;
+	struct wpb_intern_set debug_annotation_names;
+	struct wpb_intern_set debug_annotation_string_values;
 	int64_t callstack_iid;
 };
 
 struct wpb_attr {
 	struct wpb_str key;
 	struct wpb_str val;
-};
-
-struct wpb_intern_set {
-	const struct wpb_intern *entries;
-	size_t cnt;
 };
 
 struct wpb_mapping {
@@ -160,7 +161,9 @@ struct wpb_track_descriptor {
 	uint64_t sibling_merge_key;
 	uint8_t disallow_merging_with_system_tracks;
 	uint8_t emit_disallow_merging_with_system_tracks;
-	struct wpb_intern_set interned_strings;
+	struct wpb_intern_set event_names;
+	struct wpb_intern_set debug_annotation_names;
+	struct wpb_intern_set debug_annotation_string_values;
 };
 
 enum wpb_ftrace_event_kind {

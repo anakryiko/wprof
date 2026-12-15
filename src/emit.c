@@ -442,6 +442,19 @@ static struct hashmap *tracks;
 static u64 dyn_track_next_id = 1;
 static __thread struct wpb_writer *cur_wpb_writer;
 
+struct emit_state {
+	struct wpb_track_event ev;
+	struct pb_anns anns;
+	struct pb_id_set flow_ids;
+	int callstack_iid;
+	/* runtime-interned strings, one iid space per interned table (see enum pb_str_table) */
+	struct str_iid_domain name_iids;
+	struct str_iid_domain annk_iids;
+	struct str_iid_domain annv_iids;
+};
+
+static __thread struct emit_state em;
+
 static inline struct track_key track_key(enum dyn_track_kind kind, u32 id1, u64 id2)
 {
 	return (struct track_key) { .kind = kind, .id1 = id1, .id2 = id2 };
@@ -573,6 +586,16 @@ static const char *cuda_channel_type_str(u8 channel_type)
 	}
 }
 
+/* runtime-interned iids of a table start right after its fixed ones */
+static void init_str_iid_domain(struct str_iid_domain *d, int first_iid, const char *desc)
+{
+	*d = (struct str_iid_domain) {
+		.str_iids = hashmap__new(str_hash_fn, str_equal_fn, NULL),
+		.next_str_iid = first_iid,
+		.domain_desc = desc,
+	};
+}
+
 int init_emit(struct worker_state *w)
 {
 	tasks = hashmap__new(hash_identity_fn, hash_equal_fn, NULL);
@@ -599,6 +622,10 @@ int init_emit(struct worker_state *w)
 	if (!utrace_flow_ids)
 		return -ENOMEM;
 
+	init_str_iid_domain(&em.name_iids, NAME_END_IID, "event_name");
+	init_str_iid_domain(&em.annk_iids, ANNK_END_IID, "ann_name");
+	init_str_iid_domain(&em.annv_iids, ANNV_END_IID, "ann_value");
+
 	cur_wpb_writer = w->wpb_writer;
 
 	/*
@@ -619,16 +646,6 @@ int init_emit(struct worker_state *w)
 /*
  * HIGH-LEVEL TRACE RECORD EMITTING INTERFACES
  */
-struct emit_state {
-	struct wpb_track_event ev;
-	struct pb_anns anns;
-	struct pb_str_iids str_iids;
-	struct pb_id_set flow_ids;
-	int callstack_iid;
-};
-
-static __thread struct emit_state em;
-
 __unused
 static void __emit_kv_str(struct pb_str key, struct pb_str value)
 {
@@ -720,12 +737,6 @@ static void emit_callstack(struct worker_state *w, int iid)
 	em.callstack_iid = iid;
 }
 
-__unused
-static void emit_str_iid(pb_iid iid, const char *key)
-{
-	append_str_iid(&em.str_iids, iid, key);
-}
-
 struct emit_rec { bool done; };
 
 static __thread struct wpb_intern *wpb_interns;
@@ -810,7 +821,7 @@ static struct wpb_intern *wpb_get_interns(int cnt)
 	return wpb_interns;
 }
 
-static void wpb_convert_interns(struct wpb_intern *dst, const struct pb_str_iids *src)
+static struct wpb_intern_set wpb_convert_interns(struct wpb_intern *dst, const struct pb_str_iids *src)
 {
 	for (int i = 0; i < src->cnt; i++) {
 		const char *s = src->strs[i];
@@ -819,24 +830,33 @@ static void wpb_convert_interns(struct wpb_intern *dst, const struct pb_str_iids
 		dst[i].s = s;
 		dst[i].len = strlen(s);
 	}
+	return (struct wpb_intern_set){ .entries = dst, .cnt = src->cnt };
+}
+
+/* strings interned since the last packet, to be carried as that packet's interned data */
+static void wpb_pending_interns(struct wpb_intern_set *names, struct wpb_intern_set *ann_names,
+				struct wpb_intern_set *ann_values)
+{
+	int cnt = em.name_iids.pending.cnt + em.annk_iids.pending.cnt + em.annv_iids.pending.cnt;
+	struct wpb_intern *interns = wpb_get_interns(cnt);
+
+	*names = wpb_convert_interns(interns, &em.name_iids.pending);
+	*ann_names = wpb_convert_interns(interns + names->cnt, &em.annk_iids.pending);
+	*ann_values = wpb_convert_interns(interns + names->cnt + ann_names->cnt, &em.annv_iids.pending);
 }
 
 static void reset_pending_emit_state(void)
 {
-	reset_str_iids(&em.str_iids);
+	reset_str_iids(&em.name_iids.pending);
+	reset_str_iids(&em.annk_iids.pending);
+	reset_str_iids(&em.annv_iids.pending);
 	ids_reset(&em.flow_ids);
 	em.callstack_iid = 0;
 }
 
 static void wpb_emit_track_descriptor_with_interns(struct wpb_track_descriptor *desc)
 {
-	struct wpb_intern *interns = wpb_get_interns(em.str_iids.cnt);
-
-	wpb_convert_interns(interns, &em.str_iids);
-	desc->interned_strings = (struct wpb_intern_set) {
-		.entries = interns,
-		.cnt = em.str_iids.cnt,
-	};
+	wpb_pending_interns(&desc->event_names, &desc->debug_annotation_names, &desc->debug_annotation_string_values);
 	wpb_emit_track_descriptor(cur_wpb_writer, desc);
 	reset_pending_emit_state();
 }
@@ -844,17 +864,14 @@ static void wpb_emit_track_descriptor_with_interns(struct wpb_track_descriptor *
 static void emit_cleanup(struct emit_rec *r)
 {
 	struct wpb_annot annots[MAX_ANN_CNT];
-	struct wpb_intern *interns = wpb_get_interns(em.str_iids.cnt);
 
 	wpb_convert_annotations(annots, &em.anns);
-	wpb_convert_interns(interns, &em.str_iids);
+	wpb_pending_interns(&em.ev.event_names, &em.ev.debug_annotation_names, &em.ev.debug_annotation_string_values);
 
 	em.ev.annots = annots;
 	em.ev.annot_cnt = em.anns.cnt;
 	em.ev.flow_ids = (const uint64_t *)em.flow_ids.ids;
 	em.ev.flow_cnt = em.flow_ids.cnt;
-	em.ev.interns = interns;
-	em.ev.intern_cnt = em.str_iids.cnt;
 	em.ev.callstack_iid = em.callstack_iid;
 
 	wpb_emit_track_event(cur_wpb_writer, &em.ev);
@@ -1335,21 +1352,21 @@ static void emit_thread_track_descr(const struct wprof_task *t, const char *comm
 	wpb_emit_track_descriptor_with_interns(&desc);
 }
 
-static pb_iid emit_intern_str(struct worker_state *w, const char *s)
+static pb_iid emit_intern_str(struct str_iid_domain *d, const char *s)
 {
 	pb_iid iid = 0;
 	bool new_iid;
 	const char *iid_str;
 
-	iid = str_iid_for(&w->name_iids, s, &new_iid, &iid_str);
+	iid = str_iid_for(d, s, &new_iid, &iid_str);
 	if (new_iid)
-		emit_str_iid(iid, iid_str);
+		append_str_iid(&d->pending, iid, iid_str);
 	return iid;
 }
 
 static void emit_pmu_intern_names(struct worker_state *w)
 {
-	struct pb_str_iids iids = {};
+	struct pb_str_iids names = {}, ann_names = {};
 	char buf[256];
 	const char *s;
 
@@ -1359,37 +1376,37 @@ static void emit_pmu_intern_names(struct worker_state *w)
 	for (int i = 0; i < env.pmu_real_cnt; i++) {
 		struct pmu_event *pmu = &env.pmu_reals[i];
 		snprintf(buf, sizeof(buf), "pmu:%s", pmu->name);
-		pmu->name_iid = str_iid_for(&w->name_iids, buf, NULL, &s);
-		append_str_iid(&iids, pmu->name_iid, s);
+		pmu->name_iid = str_iid_for(&em.annk_iids, buf, NULL, &s);
+		append_str_iid(&ann_names, pmu->name_iid, s);
 	}
 	for (int i = 0; i < env.pmu_deriv_cnt; i++) {
 		struct pmu_event *pmu = &env.pmu_derivs[i];
 		snprintf(buf, sizeof(buf), "pmu:%s", pmu->name);
-		pmu->name_iid = str_iid_for(&w->name_iids, buf, NULL, &s);
-		append_str_iid(&iids, pmu->name_iid, s);
+		pmu->name_iid = str_iid_for(&em.annk_iids, buf, NULL, &s);
+		append_str_iid(&ann_names, pmu->name_iid, s);
 	}
 	for (int i = 0; i < env.pmu_event_cnt; i++) {
 		struct pmu_event *pmu = &env.pmu_events[i];
 		bool new_iid;
 
-		pmu->name_iid = str_iid_for(&w->name_iids, pmu->name, &new_iid, &s);
+		pmu->name_iid = str_iid_for(&em.name_iids, pmu->name, &new_iid, &s);
 		if (new_iid)
-			append_str_iid(&iids, pmu->name_iid, s);
+			append_str_iid(&names, pmu->name_iid, s);
 	}
 
-	struct wpb_intern *interns = wpb_get_interns(iids.cnt);
-	wpb_convert_interns(interns, &iids);
+	struct wpb_intern *interns = wpb_get_interns(names.cnt + ann_names.cnt);
 	struct wpb_interned_data data = {
 		.ts = 0,
 		.trusted_packet_sequence_id = WPB_SEQ_ID_THREADS,
-		.event_names = { .entries = interns, .cnt = iids.cnt },
-		.debug_annotation_names = { .entries = interns, .cnt = iids.cnt },
-		.debug_annotation_string_values = { .entries = interns, .cnt = iids.cnt },
+		.event_names = wpb_convert_interns(interns, &names),
+		.debug_annotation_names = wpb_convert_interns(interns + names.cnt, &ann_names),
 	};
 	wpb_emit_interned_data(cur_wpb_writer, &data);
 
-	free(iids.iids);
-	free(iids.strs);
+	free(names.iids);
+	free(names.strs);
+	free(ann_names.iids);
+	free(ann_names.strs);
 }
 
 /**
@@ -1539,7 +1556,7 @@ static struct task_state *task_state(struct worker_state *w, const struct wprof_
 	st->tid = t->tid;
 	st->pid = t->pid;
 	wprof_strlcpy(st->comm, t->comm, sizeof(st->comm));
-	st->name_iid = emit_intern_str(w, t->comm);
+	st->name_iid = emit_intern_str(&em.name_iids, t->comm);
 
 	hashmap__set(tasks, key, st, NULL, NULL);
 
@@ -1779,7 +1796,7 @@ static void emit_embed_callstack(struct worker_state *w, const struct wprof_task
 	for (int d = old_depth - 1; d >= common; d--) {
 		const struct wstack_frame *f = wstack_frame(hdr, old_frame_ids[d]);
 		const char *name = format_stack_frame(hdr, f, name_buf, sizeof(name_buf), 0);
-		pb_iid name_iid = emit_intern_str(w, name);
+		pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 		emit_slice_end(s->track_id, s->cs.last_ts, iid_str(name_iid, name), IID_CAT_TIMER_CALLSTACK);
 	}
 
@@ -1787,7 +1804,7 @@ static void emit_embed_callstack(struct worker_state *w, const struct wprof_task
 	for (int d = common; d < new_depth; d++) {
 		const struct wstack_frame *f = wstack_frame(hdr, new_frame_ids[d]);
 		const char *name = format_stack_frame(hdr, f, name_buf, sizeof(name_buf), 0);
-		pb_iid name_iid = emit_intern_str(w, name);
+		pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 		emit_slice_begin(s->track_id, start_ts, iid_str(name_iid, name), IID_CAT_TIMER_CALLSTACK);
 	}
 
@@ -1818,7 +1835,7 @@ static void finalize_embed_callstacks(struct worker_state *w)
 		for (int d = s->cs.active_depth - 1; d >= 0; d--) {
 			const struct wstack_frame *f = wstack_frame(hdr, frame_ids[d]);
 			const char *name = format_stack_frame(hdr, f, name_buf, sizeof(name_buf), 0);
-			pb_iid name_iid = emit_intern_str(w, name);
+			pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 			emit_slice_end(s->track_id, s->cs.last_ts, iid_str(name_iid, name), IID_CAT_TIMER_CALLSTACK);
 		}
 
@@ -2085,7 +2102,7 @@ static void emit_switch(struct worker_state *w, const struct wevent *e, struct s
 				emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
 
 			emit_kv_str(IID_ANNK_WAKEE,
-				    iid_str(emit_intern_str(w, task.comm), task.comm));
+				    iid_str(emit_intern_str(&em.annv_iids, task.comm), task.comm));
 			if (env.emit_tidpid) {
 				emit_kv_int(IID_ANNK_WAKEE_TID, task_tid(&task));
 				emit_kv_int(IID_ANNK_WAKEE_PID, task.pid);
@@ -2126,7 +2143,7 @@ static void emit_switch(struct worker_state *w, const struct wevent *e, struct s
 			emit_kv_str(IID_ANNK_OFFCPU_REASON, task_state_ann_iid(s->prev_state));
 
 		emit_kv_str(IID_ANNK_SWITCH_TO,
-			    iid_str(emit_intern_str(w, next.comm), next.comm));
+			    iid_str(emit_intern_str(&em.annv_iids, next.comm), next.comm));
 		if (env.emit_tidpid) {
 			emit_kv_int(IID_ANNK_SWITCH_TO_TID, task_tid(&next));
 			emit_kv_int(IID_ANNK_SWITCH_TO_PID, next.pid);
@@ -2136,7 +2153,7 @@ static void emit_switch(struct worker_state *w, const struct wevent *e, struct s
 				   s->prev_oncpu_ts ? e->ts - s->prev_oncpu_ts : 0);
 
 		if (s->prev_renamed)
-			emit_kv_str(IID_ANNK_RENAMED_TO, iid_str(emit_intern_str(w, task.comm), task.comm));
+			emit_kv_str(IID_ANNK_RENAMED_TO, iid_str(emit_intern_str(&em.annv_iids, task.comm), task.comm));
 
 		if (env.requested_stack_traces & ST_OFFCPU) {
 			/* use stitched native+Python callstack when available */
@@ -2192,7 +2209,7 @@ skip_waking:
 
 		if (s->has_waking) {
 			emit_kv_str(IID_ANNK_WAKER,
-				    iid_str(emit_intern_str(w, waker.comm), waker.comm));
+				    iid_str(emit_intern_str(&em.annv_iids, waker.comm), waker.comm));
 			if (env.emit_tidpid) {
 				emit_kv_int(IID_ANNK_WAKER_TID, task_tid(&waker));
 				emit_kv_int(IID_ANNK_WAKER_PID, waker.pid);
@@ -2211,7 +2228,7 @@ skip_waking:
 		}
 
 		emit_kv_str(IID_ANNK_SWITCH_FROM,
-			    iid_str(emit_intern_str(w, task.comm), task.comm));
+			    iid_str(emit_intern_str(&em.annv_iids, task.comm), task.comm));
 		if (env.emit_tidpid) {
 			emit_kv_int(IID_ANNK_SWITCH_FROM_TID, task_tid(&task));
 			emit_kv_int(IID_ANNK_SWITCH_FROM_PID, task.pid);
@@ -2422,7 +2439,7 @@ static void emit_fork(struct worker_state *w, const struct wevent *e)
 				emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
 
 			emit_kv_str(IID_ANNK_FORKED_INTO,
-				    iid_str(emit_intern_str(w, child.comm), child.comm));
+				    iid_str(emit_intern_str(&em.annv_iids, child.comm), child.comm));
 			emit_flow_id2(FLOW_FORK, e->ts, task_tid(&child));
 			if (env.emit_tidpid) {
 				emit_kv_int(IID_ANNK_FORKED_INTO_TID, task_tid(&child));
@@ -2440,7 +2457,7 @@ static void emit_fork(struct worker_state *w, const struct wevent *e)
 				emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
 
 			emit_kv_str(IID_ANNK_FORKED_FROM,
-				    iid_str(emit_intern_str(w, task.comm), task.comm));
+				    iid_str(emit_intern_str(&em.annv_iids, task.comm), task.comm));
 			emit_flow_id2(FLOW_FORK, e->ts, task_tid(&child));
 			if (env.emit_tidpid) {
 				emit_kv_int(IID_ANNK_FORKED_FROM_TID, task_tid(&task));
@@ -2501,7 +2518,7 @@ static void emit_exec(struct worker_state *w, const struct wevent *e)
 			emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
 
 		const char *fname = wevent_str(hdr, e->exec.filename_stroff);
-		emit_kv_str(IID_ANNK_FILENAME, iid_str(emit_intern_str(w, fname), fname));
+		emit_kv_str(IID_ANNK_FILENAME, iid_str(emit_intern_str(&em.annv_iids, fname), fname));
 		if (task.tid != e->exec.old_tid)
 			emit_kv_int(IID_ANNK_TID_CHANGED_FROM, e->exec.old_tid);
 	}
@@ -2558,8 +2575,8 @@ static void emit_task_rename(struct worker_state *w, const struct wevent *e)
 		if (env.emit_numa)
 			emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
 
-		emit_kv_str(IID_ANNK_OLD_NAME, iid_str(emit_intern_str(w, task.comm), task.comm));
-		emit_kv_str(IID_ANNK_NEW_NAME, iid_str(emit_intern_str(w, new_comm), new_comm));
+		emit_kv_str(IID_ANNK_OLD_NAME, iid_str(emit_intern_str(&em.annv_iids, task.comm), task.comm));
+		emit_kv_str(IID_ANNK_NEW_NAME, iid_str(emit_intern_str(&em.annv_iids, new_comm), new_comm));
 	}
 
 	emit_thread_track_descr(&task, new_comm);
@@ -2626,7 +2643,7 @@ skip_emit:
 	const char *new_comm = wevent_str(hdr, e->rename.new_comm_stroff);
 	wprof_strlcpy(st->comm, new_comm, sizeof(st->comm));
 
-	st->name_iid = emit_intern_str(w, new_comm);
+	st->name_iid = emit_intern_str(&em.name_iids, new_comm);
 
 	return 0;
 }
@@ -2754,7 +2771,7 @@ static void emit_waking(struct worker_state *w, const struct wevent *e, enum wak
 		emit_kv_int(IID_ANNK_CPU, e->cpu);
 		if (env.emit_numa)
 			emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
-		emit_kv_str(IID_ANNK_WAKEE, iid_str(emit_intern_str(w, wakee.comm), wakee.comm));
+		emit_kv_str(IID_ANNK_WAKEE, iid_str(emit_intern_str(&em.annv_iids, wakee.comm), wakee.comm));
 		if (env.emit_tidpid) {
 			emit_kv_int(IID_ANNK_WAKEE_TID, task_tid(&wakee));
 			emit_kv_int(IID_ANNK_WAKEE_PID, wakee.pid);
@@ -2846,7 +2863,7 @@ static void emit_hardirq_exit(struct worker_state *w, const struct wevent *e)
 
 	const char *action = wevent_str(hdr, e->hardirq.name_stroff);
 	const char *slice_name = sfmt("HARDIRQ:%s", action);
-	struct pb_str name = iid_str(emit_intern_str(w, slice_name), slice_name);
+	struct pb_str name = iid_str(emit_intern_str(&em.name_iids, slice_name), slice_name);
 
 	u64 start_ts = clamp_ts(e->hardirq.hardirq_ts);
 	emit_slice_begin(trackid_thread(&task), start_ts, name, IID_CAT_HARDIRQ) {
@@ -2854,7 +2871,7 @@ static void emit_hardirq_exit(struct worker_state *w, const struct wevent *e)
 		if (env.emit_numa)
 			emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
 		emit_kv_int(IID_ANNK_IRQ, e->hardirq.irq);
-		emit_kv_str(IID_ANNK_ACTION, iid_str(emit_intern_str(w, action), action));
+		emit_kv_str(IID_ANNK_ACTION, iid_str(emit_intern_str(&em.annv_iids, action), action));
 	}
 	emit_slice_end(trackid_thread(&task), e->ts, name, IID_CAT_HARDIRQ) {
 		const struct pmu_val *pmu_vals = wevent_pmu_vals(hdr, e->hardirq.pmu_vals_id);
@@ -2997,7 +3014,7 @@ static void emit_wq_end(struct worker_state *w, const struct wevent *e)
 		emit_kv_int(IID_ANNK_CPU, e->cpu);
 		if (env.emit_numa)
 			emit_kv_int(IID_ANNK_NUMA_NODE, e->numa_node);
-		emit_kv_str(IID_ANNK_ACTION, iid_str(emit_intern_str(w, desc), desc));
+		emit_kv_str(IID_ANNK_ACTION, iid_str(emit_intern_str(&em.annv_iids, desc), desc));
 	}
 	emit_slice_end(trackid_thread(&task),
 		       e->ts,
@@ -3072,10 +3089,10 @@ static void emit_scx_dsq_end(struct worker_state *w, const struct wevent *e)
 	emit_track_descrs(w, &task);
 
 	const char *insert_type_str = scx_dsq_insert_type_str(e->scx_dsq.scx_dsq_insert_type);
-	pb_iid insert_type_str_iid = emit_intern_str(w, insert_type_str);
+	pb_iid insert_type_str_iid = emit_intern_str(&em.annv_iids, insert_type_str);
 
 	const char *name = sfmt("DSQ:%s_0x%llx", insert_type_str, (u64)e->scx_dsq.scx_dsq_id);
-	pb_iid name_iid = emit_intern_str(w, name);
+	pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 
 	u64 start_ts = clamp_ts(e->scx_dsq.scx_dsq_insert_ts);
 	emit_slice_begin(trackid_thread(&task),
@@ -3348,7 +3365,7 @@ static void req_thread_slice_end(struct worker_state *w, struct track_state *rts
 				 const struct pmu_val *req_ctrs, u64 req_oncpu_ns, u64 req_offcpu_ns)
 {
 	const char *task_name = sfmt("%s (%d)", st->comm, st->tid);
-	struct pb_str name = iid_str(emit_intern_str(w, task_name), task_name);
+	struct pb_str name = iid_str(emit_intern_str(&em.name_iids, task_name), task_name);
 
 	emit_slice_end(rts->track_id, ts, name, IID_CAT_REQUEST_THREAD) {
 		if (rts->req_thread.task_id) {
@@ -3383,13 +3400,14 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 	u64 req_id = e->req.req_id;
 	const char *req_name = wevent_str(hdr, e->req.req_name_stroff);
 
-	pb_iid req_name_iid = emit_intern_str(w, req_name);
+	pb_iid req_name_iid = emit_intern_str(&em.name_iids, req_name);
+	pb_iid req_name_val_iid = emit_intern_str(&em.annv_iids, req_name);
 
 	const char *thread_req_name = sfmt("REQ:%s (%llu)", req_name, req_id);
-	pb_iid thread_req_name_iid = emit_intern_str(w, thread_req_name);
+	pb_iid thread_req_name_iid = emit_intern_str(&em.name_iids, thread_req_name);
 
 	const char *task_name = sfmt("%s (%d)", st->comm, st->tid);
-	pb_iid task_name_iid = emit_intern_str(w, task_name);
+	pb_iid task_name_iid = emit_intern_str(&em.name_iids, task_name);
 
 	int req_stack_id = (env.requested_stack_traces & ST_REQ) ? e->req.req_stack_id : 0;
 
@@ -3426,7 +3444,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 		begin_ts = rs->req.start_ts ? clamp_ts(rs->req.start_ts) : env.sess_start_ts;
 
 		emit_slice_begin(req_track_uuid, begin_ts, iid_str(req_name_iid, req_name), IID_CAT_REQUEST) {
-			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 			emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 			emit_flow_id(FLOW_REQ, req_id);
 		}
@@ -3440,12 +3458,12 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 
 		/* emitted before the slice opens, so the marker sits beside it instead of nesting */
 		emit_instant(req_track_uuid, e->ts, IID_NAME_REQUEST_BEGIN, IID_CAT_REQUEST_BEGIN) {
-			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 			emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 		}
 
 		emit_slice_begin(req_track_uuid, rs->req.start_ts, iid_str(req_name_iid, req_name), IID_CAT_REQUEST) {
-			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 			emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 			emit_flow_id(FLOW_REQ, req_id);
 		}
@@ -3453,7 +3471,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 
 		if (env.emit_req_embed) {
 			emit_instant(thread_req_track_uuid, e->ts, iid_str(thread_req_name_iid, thread_req_name), IID_CAT_REQUEST_BEGIN) {
-				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 				emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 				if (first_embed_event)
 					emit_flow_id(FLOW_REQ, req_id);
@@ -3468,7 +3486,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 			if (!rts->req_thread.open) {
 				emit_slice_begin(rts->track_id,
 						 e->ts, iid_str(task_name_iid, task_name), IID_CAT_REQUEST_THREAD) {
-					emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+					emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 					emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 				}
 				rts->req_thread.open = true;
@@ -3478,7 +3496,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 
 		if (env.emit_req_embed) {
 			emit_slice_begin(thread_req_track_uuid, e->ts, iid_str(thread_req_name_iid, thread_req_name), IID_CAT_REQUEST_THREAD) {
-				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 				emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 				if (first_embed_event)
 					emit_flow_id(FLOW_REQ, req_id);
@@ -3498,9 +3516,10 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 			req_thread_slice_end(w, rts, e->ts, req_id, st, req_ctrs, req_oncpu_ns, req_offcpu_ns);
 		} else if (env.emit_req_split) {
 			emit_instant(rts->track_id, e->ts, IID_NAME_REQUEST_UNSET, IID_CAT_REQUEST_UNSET) {
-				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 				emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
-				emit_kv_str(IID_ANNK_REQ_TASK_COMM, iid_str(st->name_iid, st->comm));
+				emit_kv_str(IID_ANNK_REQ_TASK_COMM,
+					    iid_str(emit_intern_str(&em.annv_iids, st->comm), st->comm));
 				emit_kv_int(IID_ANNK_REQ_TASK_TID, task_tid(&task));
 			}
 		}
@@ -3523,7 +3542,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 			ets->req_embed.open = false;
 		} else if (env.emit_req_embed) {
 			emit_instant(thread_req_track_uuid, e->ts, iid_str(thread_req_name_iid, thread_req_name), IID_CAT_REQUEST_UNSET) {
-				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 				emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 				emit_flow_id2(FLOW_REQ_THREAD, req_id, task.tid);
 				emit_callstack(w, req_stack_id);
@@ -3564,7 +3583,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 
 		if (env.emit_req_embed) {
 			emit_instant(thread_req_track_uuid, e->ts, iid_str(thread_req_name_iid, thread_req_name), cat) {
-				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 				emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 				if (closes && latency_known)
 					emit_kv_float(IID_ANNK_REQ_LATENCY_US, "%.6lf", latency_us);
@@ -3577,7 +3596,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 
 		if (closes) {
 			emit_slice_end(req_track_uuid, e->ts, iid_str(req_name_iid, req_name), IID_CAT_REQUEST) {
-				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+				emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 				emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 				if (latency_known)
 					emit_kv_float(IID_ANNK_REQ_LATENCY_US, "%.6lf", latency_us);
@@ -3587,7 +3606,7 @@ static void emit_req_event(struct worker_state *w, const struct wevent *e,
 
 		/* emitted after any slice end, so the marker lands on the track rather than inside the slice */
 		emit_instant(req_track_uuid, e->ts, name, cat) {
-			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_iid, req_name));
+			emit_kv_str(IID_ANNK_REQ_NAME, iid_str(req_name_val_iid, req_name));
 			emit_kv_int(IID_ANNK_REQ_ID, e->req.req_id);
 		}
 		rs->req.last_event = e->req.req_event;
@@ -3743,7 +3762,8 @@ static void emit_req_task_event(struct worker_state *w, const struct wevent *e,
 		if (env.emit_req_split) {
 			emit_instant(rts->track_id, e->ts,
 				     IID_NAME_TASK_ENQUEUE, IID_CAT_REQ_TASK_ENQUEUE) {
-				emit_kv_str(IID_ANNK_REQ_TASK_COMM, iid_str(st->name_iid, st->comm));
+				emit_kv_str(IID_ANNK_REQ_TASK_COMM,
+					    iid_str(emit_intern_str(&em.annv_iids, st->comm), st->comm));
 				emit_kv_int(IID_ANNK_REQ_TASK_TID, task_tid(&task));
 				emit_kv_int(IID_ANNK_REQ_ID, e->req_task.req_id);
 				emit_kv_int(IID_ANNK_REQ_TASK_ID, e->req_task.req_task_id);
@@ -3774,7 +3794,7 @@ static void emit_req_task_event(struct worker_state *w, const struct wevent *e,
 
 		if (env.emit_req_split) {
 			const char *task_name = sfmt("%s (%d)", st->comm, st->tid);
-			struct pb_str name = iid_str(emit_intern_str(w, task_name), task_name);
+			struct pb_str name = iid_str(emit_intern_str(&em.name_iids, task_name), task_name);
 
 			if (!rts->req_thread.open) {
 				emit_slice_begin(rts->track_id, e->ts, name, IID_CAT_REQUEST_THREAD) {
@@ -3791,7 +3811,8 @@ static void emit_req_task_event(struct worker_state *w, const struct wevent *e,
 			 */
 			if (rts->req_thread.task_id) {
 				emit_instant(rts->track_id, e->ts, IID_NAME_TASK_DEQUEUE, IID_CAT_REQ_TASK_DEQUEUE) {
-					emit_kv_str(IID_ANNK_REQ_TASK_COMM, iid_str(st->name_iid, st->comm));
+					emit_kv_str(IID_ANNK_REQ_TASK_COMM,
+						    iid_str(emit_intern_str(&em.annv_iids, st->comm), st->comm));
 					emit_kv_int(IID_ANNK_REQ_TASK_TID, task_tid(&task));
 					emit_kv_int(IID_ANNK_REQ_ID, e->req_task.req_id);
 					emit_kv_int(IID_ANNK_REQ_TASK_ID, e->req_task.req_task_id);
@@ -3840,7 +3861,8 @@ static void emit_req_task_event(struct worker_state *w, const struct wevent *e,
 			} else if (rts->req_thread.task_id && rts->req_thread.task_id != e->req_task.req_task_id) {
 				/* the work item this slice didn't take reports on its own */
 				emit_instant(rts->track_id, e->ts, IID_NAME_TASK_COMPLETE, IID_CAT_REQ_TASK_COMPLETE) {
-					emit_kv_str(IID_ANNK_REQ_TASK_COMM, iid_str(st->name_iid, st->comm));
+					emit_kv_str(IID_ANNK_REQ_TASK_COMM,
+						    iid_str(emit_intern_str(&em.annv_iids, st->comm), st->comm));
 					emit_kv_int(IID_ANNK_REQ_TASK_TID, task_tid(&task));
 					emit_kv_int(IID_ANNK_REQ_ID, e->req_task.req_id);
 					emit_kv_int(IID_ANNK_REQ_TASK_ID, e->req_task.req_task_id);
@@ -3894,7 +3916,7 @@ static void emit_req_rpc_event(struct worker_state *w, const struct wevent *e)
 	if (is_request) {
 		const char *s = sfmt("RPC:%s.%s", service, method);
 
-		name = iid_str(emit_intern_str(w, s), s);
+		name = iid_str(emit_intern_str(&em.name_iids, s), s);
 		cat = IID_CAT_REQ_RPC_REQUEST;
 	} else {
 		name = iid_str(IID_NAME_RPC_RESPONSE, "RPC_RESPONSE");
@@ -4304,11 +4326,11 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 	}
 
 	const char *name = cuda_kern_name_demangled ?: cuda_kern_name;
-	pb_iid name_iid = emit_intern_str(w, name);
+	pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 
 	emit_slice_begin(track_uuid, clamp_ts(e->ts), iid_str(name_iid, name), IID_CAT_CUDA_KERNEL) {
 		if (name != cuda_kern_name) {
-			pb_iid mangled_name_iid = emit_intern_str(w, cuda_kern_name);
+			pb_iid mangled_name_iid = emit_intern_str(&em.annv_iids, cuda_kern_name);
 			emit_kv_str(IID_ANNK_CUDA_MANGLED_NAME, iid_str(mangled_name_iid, cuda_kern_name));
 		}
 
@@ -4732,7 +4754,7 @@ static void emit_cuda_api(struct worker_state *w, const struct wevent *e)
 	default: name = "???"; break;
 	}
 
-	pb_iid name_iid = emit_intern_str(w, name);
+	pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 	int stack_id = (env.requested_stack_traces & ST_CUDA) ? e->cuda_api.cuda_stack_id : 0;
 
 	emit_slice_begin(track_uuid, clamp_ts(e->ts), iid_str(name_iid, name), IID_CAT_CUDA_API) {
@@ -4952,7 +4974,7 @@ static void uscope_emit_begin(struct worker_state *w, struct uscope_entry *u)
 	struct wprof_task task = wevent_resolve_task(hdr, e->task_id);
 	u64 track_uuid = ensure_pytrace_thread_track(task.tid);
 	const char *name = e->rf.name_stroff ? wevent_str(hdr, e->rf.name_stroff) : "?";
-	pb_iid name_iid = emit_intern_str(w, name);
+	pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 
 	emit_slice_begin(track_uuid, u->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
 		emit_pytorch_link(e);
@@ -4982,10 +5004,10 @@ static void emit_pytrace_event(struct worker_state *w, const struct wevent *e)
 	const char *file = e->pytrace.file_name_stroff ? wevent_str(hdr, e->pytrace.file_name_stroff) : NULL;
 	const char *base = file ? strrchr(file, '/') : NULL;
 	base = base ? base + 1 : file;
-	pb_iid file_iid = file ? emit_intern_str(w, file) : 0;
+	pb_iid file_iid = file ? emit_intern_str(&em.annv_iids, file) : 0;
 
 	const char *display_name = base ? sfmt("%s (%s:%u)", func_name, base, e->pytrace.lineno) : func_name;
-	pb_iid name_iid = emit_intern_str(w, display_name);
+	pb_iid name_iid = emit_intern_str(&em.name_iids, display_name);
 
 	if (e->kind == EV_PYTRACE_ENTRY) {
 		/*
@@ -5156,7 +5178,7 @@ static void emit_pytorch_event_split(struct worker_state *w, const struct wevent
 	emit_track_descrs(w, &task);
 	u64 track_uuid = ensure_pytorch_thread_track(task.tid);
 	const char *name = e->rf.name_stroff ? wevent_str(hdr, e->rf.name_stroff) : "?";
-	pb_iid name_iid = emit_intern_str(w, name);
+	pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 
 	if (e->kind == EV_PYTORCH_ENTRY) {
 		emit_slice_begin(track_uuid, e->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
@@ -5577,7 +5599,7 @@ static void emit_utrace_args(struct worker_state *w, const struct wevent *e,
 				name_str = sfmt("arg%d", p->arg.arg_idx);
 		}
 		/* annotation keys are stored by pointer and encoded later, so intern them */
-		struct pb_str name = iid_str(emit_intern_str(w, name_str), name_str);
+		struct pb_str name = iid_str(emit_intern_str(&em.annk_iids, name_str), name_str);
 
 		char vbuf[256];
 
@@ -5603,7 +5625,7 @@ static void emit_utrace_anns(struct worker_state *w, const struct wevent *e, con
 
 		utrace_render_tmpl(buf, sizeof(buf), w->dump_hdr, e, t, ann->segs, ann->seg_cnt, arg_cnt);
 
-		struct pb_str name = iid_str(emit_intern_str(w, ann->name), ann->name);
+		struct pb_str name = iid_str(emit_intern_str(&em.annk_iids, ann->name), ann->name);
 
 		emit_kv_str(name, sfmt("%s", buf));
 	}
@@ -5653,7 +5675,7 @@ static void emit_utrace_event(struct worker_state *w, const struct wevent *e)
 	} else {
 		name = utrace_probe_name(arg_cfg);
 	}
-	pb_iid name_iid = emit_intern_str(w, name);
+	pb_iid name_iid = emit_intern_str(&em.name_iids, name);
 
 	u32 stack_id = (env.requested_stack_traces & ST_UTRACE) ? e->utrace.utrace_stack_id : 0;
 

@@ -80,8 +80,9 @@ pub struct WpbTrackEvent {
     annot_cnt: usize,
     flow_ids: *const u64,
     flow_cnt: usize,
-    interns: *const WpbIntern,
-    intern_cnt: usize,
+    event_names: WpbInternSet,
+    debug_annotation_names: WpbInternSet,
+    debug_annotation_string_values: WpbInternSet,
     callstack_iid: i64,
 }
 
@@ -155,7 +156,9 @@ pub struct WpbTrackDescriptor {
     sibling_merge_key: u64,
     disallow_merging_with_system_tracks: u8,
     emit_disallow_merging_with_system_tracks: u8,
-    interned_strings: WpbInternSet,
+    event_names: WpbInternSet,
+    debug_annotation_names: WpbInternSet,
+    debug_annotation_string_values: WpbInternSet,
 }
 
 #[repr(C)]
@@ -223,7 +226,7 @@ impl WpbWriter {
     fn emit_track_event(&mut self, ev: &WpbTrackEvent) -> Result<(), c_int> {
         let annots = checked_slice(ev.annots, ev.annot_cnt);
         let flow_ids = checked_slice(ev.flow_ids, ev.flow_cnt);
-        let interns = checked_slice(ev.interns, ev.intern_cnt);
+        let interns = InternSets::new(&ev.event_names, &ev.debug_annotation_names, &ev.debug_annotation_string_values);
 
         {
             let te = self.track_event.as_mut().unwrap();
@@ -235,7 +238,7 @@ impl WpbWriter {
         if has_interned_data {
             let data = self.interned_data.as_mut().unwrap();
             reset_track_event_interned_data(data);
-            fill_interned_data(data, interns);
+            fill_interned_data(data, &interns);
         }
 
         self.packet.timestamp = Some(ev.ts);
@@ -406,10 +409,14 @@ impl WpbWriter {
         }
 
         let mut packet = base_packet(desc.trusted_packet_sequence_id);
-        let interns = checked_intern_set(&desc.interned_strings);
+        let interns = InternSets::new(
+            &desc.event_names,
+            &desc.debug_annotation_names,
+            &desc.debug_annotation_string_values,
+        );
         if !interns.is_empty() {
             let mut interned_data = InternedData::default();
-            fill_interned_data(&mut interned_data, interns);
+            fill_interned_data(&mut interned_data, &interns);
             packet.interned_data = Some(interned_data);
         }
         packet.data = Some(trace_packet::Data::TrackDescriptor(td));
@@ -789,10 +796,33 @@ fn convert_annotation(ann: &WpbAnnot) -> DebugAnnotation {
     }
 }
 
-fn fill_interned_data(data: &mut InternedData, interns: &[WpbIntern]) {
-    fill_event_names(&mut data.event_names, interns);
-    fill_debug_annotation_names(&mut data.debug_annotation_names, interns);
-    fill_interned_strings(&mut data.debug_annotation_string_values, interns);
+/// Strings newly interned for a packet, per InternedData table.
+struct InternSets<'a> {
+    event_names: &'a [WpbIntern],
+    debug_annotation_names: &'a [WpbIntern],
+    debug_annotation_string_values: &'a [WpbIntern],
+}
+
+impl<'a> InternSets<'a> {
+    fn new(names: &'a WpbInternSet, ann_names: &'a WpbInternSet, ann_values: &'a WpbInternSet) -> Self {
+        Self {
+            event_names: checked_intern_set(names),
+            debug_annotation_names: checked_intern_set(ann_names),
+            debug_annotation_string_values: checked_intern_set(ann_values),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.event_names.is_empty()
+            && self.debug_annotation_names.is_empty()
+            && self.debug_annotation_string_values.is_empty()
+    }
+}
+
+fn fill_interned_data(data: &mut InternedData, interns: &InternSets) {
+    fill_event_names(&mut data.event_names, interns.event_names);
+    fill_debug_annotation_names(&mut data.debug_annotation_names, interns.debug_annotation_names);
+    fill_interned_strings(&mut data.debug_annotation_string_values, interns.debug_annotation_string_values);
 }
 
 fn checked_intern_set(set: &WpbInternSet) -> &[WpbIntern] {

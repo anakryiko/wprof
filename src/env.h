@@ -412,7 +412,6 @@ struct fr_chunk;		/* flight-recorder chunk; see flightrec.h */
 
 struct worker_state {
 	int worker_id;
-	struct str_iid_domain name_iids;
 
 	FILE *trace;
 	struct wpb_writer *wpb_writer;
