@@ -29,8 +29,15 @@ struct cuda_bpf_target {
 	size_t binary_cnt;
 };
 
+struct cuda_bpf_apis {
+	const char **names;
+	u64 *cookies;
+	size_t cnt;
+};
+
 static struct cuda_bpf_target *targets;
 static size_t target_cnt;
+static struct cuda_bpf_apis runtime_apis, driver_apis;
 
 static bool is_driver_library(const char *path)
 {
@@ -86,6 +93,34 @@ static void free_target(struct cuda_bpf_target *target)
 	target->binary_cnt = 0;
 }
 
+static void select_apis(struct cuda_bpf_apis *apis, bool driver)
+{
+	CUpti_CallbackDomain domain = driver ? CUPTI_CB_DOMAIN_DRIVER_API : CUPTI_CB_DOMAIN_RUNTIME_API;
+	enum wcuda_cuda_api_kind kind = driver ? WCUDA_CUDA_API_DRIVER : WCUDA_CUDA_API_RUNTIME;
+	const char **cbid_names = driver ? cupti_driver_cbid_str_map : cupti_runtime_cbid_str_map;
+	int cbid_cnt = driver ? cupti_driver_cbid_str_map_sz : cupti_runtime_cbid_str_map_sz;
+
+	apis->names = malloc(cbid_cnt * sizeof(*apis->names));
+	apis->cookies = calloc(cbid_cnt, sizeof(*apis->cookies));
+	apis->cnt = 0;
+	for (int cbid = 0; cbid < cbid_cnt; cbid++) {
+		if (cuda_api_category(domain, cbid) == CUDA_CAT_OTHER)
+			continue;
+		apis->names[apis->cnt] = cbid_names[cbid];
+		apis->cookies[apis->cnt] = ((u64)kind << 32) | cbid;
+		apis->cnt++;
+	}
+}
+
+static void free_apis(struct cuda_bpf_apis *apis)
+{
+	free(apis->names);
+	free(apis->cookies);
+	apis->names = NULL;
+	apis->cookies = NULL;
+	apis->cnt = 0;
+}
+
 void cuda_bpf_cleanup(void)
 {
 	for (size_t i = 0; i < target_cnt; i++)
@@ -93,44 +128,33 @@ void cuda_bpf_cleanup(void)
 	free(targets);
 	targets = NULL;
 	target_cnt = 0;
+	free_apis(&runtime_apis);
+	free_apis(&driver_apis);
 }
 
 static int discover_binary(struct cuda_bpf_target *target, const struct vma_info *vma, bool driver)
 {
-	CUpti_CallbackDomain domain = driver ? CUPTI_CB_DOMAIN_DRIVER_API : CUPTI_CB_DOMAIN_RUNTIME_API;
-	enum wcuda_cuda_api_kind kind = driver ? WCUDA_CUDA_API_DRIVER : WCUDA_CUDA_API_RUNTIME;
-	const char **cbid_names = driver ? cupti_driver_cbid_str_map : cupti_runtime_cbid_str_map;
-	int cbid_cnt = driver ? cupti_driver_cbid_str_map_sz : cupti_runtime_cbid_str_map_sz;
+	const struct cuda_bpf_apis *apis = driver ? &driver_apis : &runtime_apis;
 	char path[128];
 
 	/* Use /proc/<pid>/map_files/ to access binary through the process's mount namespace. */
 	snprintf(path, sizeof(path), "/proc/%d/map_files/%llx-%llx", target->pid, vma->vma_start, vma->vma_end);
 
-	const char **names = malloc(cbid_cnt * sizeof(*names));
 	struct cuda_bpf_binary bin = {
-		.offsets = calloc(cbid_cnt, sizeof(*bin.offsets)),
-		.cookies = calloc(cbid_cnt, sizeof(*bin.cookies)),
+		.offsets = calloc(apis->cnt, sizeof(*bin.offsets)),
+		.cookies = calloc(apis->cnt, sizeof(*bin.cookies)),
 	};
 
-	size_t selected_cnt = 0;
-	for (int cbid = 0; cbid < cbid_cnt; cbid++) {
-		if (cuda_api_category(domain, cbid) == CUDA_CAT_OTHER)
-			continue;
-		names[selected_cnt] = cbid_names[cbid];
-		bin.cookies[selected_cnt] = ((u64)kind << 32) | cbid;
-		selected_cnt++;
-	}
-
-	int err = elf_find_syms(path, STT_FUNC, names, selected_cnt, bin.offsets, NULL);
+	int err = elf_find_syms(path, STT_FUNC, apis->names, apis->cnt, bin.offsets, NULL);
 	if (err && err != -ENOENT)
 		goto out;
 	err = 0;
 
-	for (size_t i = 0; i < selected_cnt; i++) {
+	for (size_t i = 0; i < apis->cnt; i++) {
 		if (bin.offsets[i] == 0)
 			continue;
 		bin.offsets[bin.probe_cnt] = bin.offsets[i];
-		bin.cookies[bin.probe_cnt] = bin.cookies[i];
+		bin.cookies[bin.probe_cnt] = apis->cookies[i];
 		bin.probe_cnt++;
 	}
 	if (bin.probe_cnt == 0)
@@ -142,11 +166,9 @@ static int discover_binary(struct cuda_bpf_target *target, const struct vma_info
 	target->binaries = realloc(target->binaries, (target->binary_cnt + 1) * sizeof(*target->binaries));
 	target->binaries[target->binary_cnt] = bin;
 	target->binary_cnt++;
-	free(names);
 	return bin.probe_cnt;
 
 out:
-	free(names);
 	free_binary(&bin);
 	return err;
 }
@@ -212,6 +234,9 @@ int cuda_bpf_prepare(void)
 			add_target(*pid, false);
 		}
 	}
+
+	select_apis(&runtime_apis, false);
+	select_apis(&driver_apis, true);
 
 	for (size_t i = 0; i < target_cnt; i++) {
 		struct cuda_bpf_target *target = &targets[i];
