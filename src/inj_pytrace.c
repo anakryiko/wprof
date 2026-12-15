@@ -11,7 +11,7 @@
 #include "inj.h"
 #include "inj_common.h"
 #include "pytrace_data.h"
-#include "strset.h"
+#include "inj_strpool.h"
 #include "hashmap.h"
 
 /* Python C API type stubs -- opaque pointers, we only need them for signatures */
@@ -87,7 +87,7 @@ static struct {
 static int pytrace_thread_stats_cnt;
 #endif
 
-struct strset *pytrace_respool_strs;
+struct strpool *pytrace_respool_strs;
 
 /* Code object cache: PyCodeObject* -> cached info */
 struct pytrace_code_info {
@@ -197,8 +197,8 @@ static u32 pytrace_cache_code(u64 code_key, PyCodeObject *code)
 
 	idx = pytrace_code_cnt;
 	pytrace_code_keys[idx] = code_key;
-	int func_off = strset__add_str(pytrace_respool_strs, func_name);
-	int file_off = strset__add_str(pytrace_respool_strs, file_name);
+	int func_off = strpool__intern(pytrace_respool_strs, func_name);
+	int file_off = strpool__intern(pytrace_respool_strs, file_name);
 	pytrace_code_entries[idx].func_name_off = func_off < 0 ? 0 : func_off;
 	pytrace_code_entries[idx].file_name_off = file_off < 0 ? 0 : file_off;
 	pytrace_code_entries[idx].lineno = lineno;
@@ -308,9 +308,9 @@ int pytrace_session_setup(int events_fd, int respool_fd, int version_minor,
 	}
 
 	/* Set up dump files */
-	pytrace_respool_strs = strset__new(PYTRACE_DUMP_MAX_STRS_SZ, "", 1);
+	pytrace_respool_strs = strpool__new(PYTRACE_DUMP_MAX_STRS_SZ);
 	if (!pytrace_respool_strs) {
-		elog("Failed to create PyTrace string set\n");
+		elog("Failed to create PyTrace string pool\n");
 		err = -ENOMEM;
 		goto cleanup;
 	}
@@ -393,7 +393,7 @@ cleanup:
 		hashmap__free(pytrace_code_cache);
 		pytrace_code_cache = NULL;
 	}
-	strset__free(pytrace_respool_strs);
+	strpool__free(pytrace_respool_strs);
 	pytrace_respool_strs = NULL;
 	chunker_finalize(&pytrace_chunker);	/* closes and untracks the event stream */
 	if (pytrace_respool_dump) {
@@ -451,8 +451,6 @@ static int pytrace_session_teardown(void)
 	chunker_finalize(&pytrace_chunker);
 
 	/* write the resource pool: header, code map, then the string pool */
-	const char *strs = strset__data(pytrace_respool_strs);
-	size_t strs_sz = strset__data_size(pytrace_respool_strs);
 	long code_map_sz = pytrace_code_cnt * sizeof(struct wpytrace_code_entry);
 
 	struct wpytrace_data_hdr hdr;
@@ -463,7 +461,7 @@ static int pytrace_session_teardown(void)
 	hdr.code_map_sz = code_map_sz;
 	hdr.code_map_cnt = pytrace_code_cnt;
 	hdr.strs_off = code_map_sz;		/* string pool follows the code map */
-	hdr.strs_sz = strs_sz;
+	hdr.strs_sz = strpool__size(pytrace_respool_strs);
 
 	inj_untrack_dump_fd(fileno(pytrace_respool_dump));
 
@@ -489,8 +487,8 @@ static int pytrace_session_teardown(void)
 	}
 
 	/* Write string table */
-	if (strs_sz > 0 && fwrite(strs, 1, strs_sz, pytrace_respool_dump) != strs_sz) {
-		err = -errno;
+	err = strpool__write(pytrace_respool_strs, pytrace_respool_dump);
+	if (err) {
 		elog("Failed to write strings to PyTrace resource pool: %d\n", err);
 		return err;
 	}
@@ -505,6 +503,7 @@ static int pytrace_session_teardown(void)
 		run_ctx->pytrace_event_cnt = pytrace_chunker.total_event_cnt;
 		run_ctx->pytrace_byte_sz = pytrace_chunker.total_byte_sz;
 		run_ctx->pytrace_code_cache_cnt = pytrace_code_cnt;
+		run_ctx->pytrace_str_drop_cnt = strpool__drop_cnt(pytrace_respool_strs);
 	}
 
 #ifdef DEBUG
@@ -522,7 +521,7 @@ static int pytrace_session_teardown(void)
 #endif
 
 	vlog("PyTrace session finalized: %llu events, %u code objects, %zu string bytes\n",
-	     pytrace_chunker.total_event_cnt, pytrace_code_cnt, strs_sz);
+	     pytrace_chunker.total_event_cnt, pytrace_code_cnt, strpool__size(pytrace_respool_strs));
 
 	/* Cleanup */
 	hashmap__free(pytrace_code_cache);
@@ -533,7 +532,7 @@ static int pytrace_session_teardown(void)
 	pytrace_code_keys = NULL;
 	pytrace_code_cnt = 0;
 	pytrace_code_cap = 0;
-	strset__free(pytrace_respool_strs);
+	strpool__free(pytrace_respool_strs);
 	pytrace_respool_strs = NULL;
 
 	return 0;
