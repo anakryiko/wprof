@@ -468,7 +468,7 @@ static int pytrace_session_teardown(void)
 	if (fwrite(&hdr, sizeof(hdr), 1, pytrace_respool_dump) != 1) {
 		err = -errno;
 		elog("Failed to fwrite() PyTrace resource pool header: %d\n", err);
-		return err;
+		goto cleanup;
 	}
 
 	/* Write code object map */
@@ -482,7 +482,7 @@ static int pytrace_session_teardown(void)
 		if (fwrite(&entry, sizeof(entry), 1, pytrace_respool_dump) != 1) {
 			err = -errno;
 			elog("Failed to write PyTrace code map entry: %d\n", err);
-			return err;
+			goto cleanup;
 		}
 	}
 
@@ -490,13 +490,11 @@ static int pytrace_session_teardown(void)
 	err = strpool__write(pytrace_respool_strs, pytrace_respool_dump);
 	if (err) {
 		elog("Failed to write strings to PyTrace resource pool: %d\n", err);
-		return err;
+		goto cleanup;
 	}
 
 	fflush(pytrace_respool_dump);
 	fsync(fileno(pytrace_respool_dump));
-	fclose(pytrace_respool_dump);
-	pytrace_respool_dump = NULL;
 
 	/* Update run_ctx stats */
 	if (run_ctx) {
@@ -523,7 +521,9 @@ static int pytrace_session_teardown(void)
 	vlog("PyTrace session finalized: %llu events, %u code objects, %zu string bytes\n",
 	     pytrace_chunker.total_event_cnt, pytrace_code_cnt, strpool__size(pytrace_respool_strs));
 
-	/* Cleanup */
+cleanup:
+	fclose(pytrace_respool_dump);
+	pytrace_respool_dump = NULL;
 	hashmap__free(pytrace_code_cache);
 	pytrace_code_cache = NULL;
 	free(pytrace_code_entries);
@@ -534,8 +534,7 @@ static int pytrace_session_teardown(void)
 	pytrace_code_cap = 0;
 	strpool__free(pytrace_respool_strs);
 	pytrace_respool_strs = NULL;
-
-	return 0;
+	return err;
 }
 
 int pytrace_session_finalize(void)

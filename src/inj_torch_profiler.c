@@ -570,25 +570,25 @@ int pytorch_session_finalize(void)
 	if (fwrite(&hdr, sizeof(hdr), 1, torch_respool_dump) != 1) {
 		err = -errno;
 		elog("Failed to fwrite() PyTorch resource pool header: %d\n", err);
-		return err;
+		goto cleanup;
 	}
 
 	err = strpool__write(torch_respool_strs, torch_respool_dump);
 	if (err) {
 		elog("Failed to write strings to PyTorch resource pool: %d\n", err);
-		return err;
+		goto cleanup;
 	}
 
 	fflush(torch_respool_dump);
 	fsync(fileno(torch_respool_dump));
-	fclose(torch_respool_dump);
-	torch_respool_dump = NULL;
 
 	vlog("PyTorch profiler finalized: %llu events, %zu string bytes\n",
 	     torch_chunker.total_event_cnt, strpool__size(torch_respool_strs));
 
+cleanup:
+	fclose(torch_respool_dump);
+	torch_respool_dump = NULL;
 	strpool__free(torch_respool_strs);
 	torch_respool_strs = NULL;
-
-	return 0;
+	return err;
 }

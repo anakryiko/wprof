@@ -590,27 +590,31 @@ int cuda_dump_finalize(void)
 	if (fwrite(&hdr, sizeof(hdr), 1, cuda_respool_dump) != 1) {
 		err = -errno;
 		elog("Failed to fwrite() CUDA resource pool header: %d\n", err);
-		return err;
+		goto cleanup;
 	}
 
 	if (fwrite(devs, sizeof(*devs), hdr.dev_cnt, cuda_respool_dump) != hdr.dev_cnt) {
 		err = -errno;
 		elog("Failed to write CUDA devices to CUDA resource pool: %d\n", err);
-		return err;
+		goto cleanup;
 	}
 
 	err = strpool__write(cuda_respool_strs, cuda_respool_dump);
 	if (err) {
 		elog("Failed to write strings to CUDA resource pool: %d\n", err);
-		return err;
+		goto cleanup;
 	}
 
 	fflush(cuda_respool_dump);
 	fsync(fileno(cuda_respool_dump));
+
+cleanup:
 	fclose(cuda_respool_dump);
 	cuda_respool_dump = NULL;
-
-	return 0;
+	strpool__free(cuda_respool_strs);
+	cuda_respool_strs = NULL;
+	cuda_devices_free();
+	return err;
 }
 
 static int handle_session_end(void)

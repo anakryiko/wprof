@@ -140,6 +140,7 @@ int init_cupti_activities(void);
 int start_cupti_activities(void);
 void finalize_cupti_activities(void);
 const struct wcuda_device *cuda_devices(u32 *cnt);
+void cuda_devices_free(void);
 
 int pytrace_session_setup(int events_fd, int respool_fd, int version_minor,
 			  unsigned long *sym_addrs, int sym_addr_cnt);
