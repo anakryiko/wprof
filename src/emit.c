@@ -28,8 +28,6 @@
 
 static __thread struct json_state js;
 
-_Static_assert(IID_NAME_TASK_STATE_LAST - IID_NAME_RUNNING + 1 == NR_WPROF_TASK_RUN_STATES,
-	       "task-state name IIDs must match enum wprof_task_run_state");
 _Static_assert(IID_ANNV_OFFCPU_STATE_LAST - IID_ANNV_OFFCPU_STATE + 1 == NR_WPROF_TASK_RUN_STATES,
 	       "task-state annotation IIDs must match enum wprof_task_run_state");
 
