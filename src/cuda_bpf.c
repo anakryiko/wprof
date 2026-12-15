@@ -9,9 +9,6 @@
 #include "wprof_cupti.h"
 #include "wprof.skel.h"
 
-/* Well above current CUPTI callback IDs, with room for future additions. */
-#define CUDA_BPF_CBID_SCAN_LIMIT 4096
-
 extern const char *cupti_driver_cbid_str_map[];
 extern int cupti_driver_cbid_str_map_sz;
 extern const char *cupti_runtime_cbid_str_map[];
@@ -59,19 +56,17 @@ static bool process_has_libcuda(int pid)
 	return false;
 }
 
-static int add_target(int pid, bool required)
+static void add_target(int pid, bool required)
 {
 	for (size_t i = 0; i < target_cnt; i++) {
 		if (targets[i].pid == pid) {
 			targets[i].required |= required;
-			return 0;
+			return;
 		}
 	}
-	struct cuda_bpf_target *tmp = realloc(targets, (target_cnt + 1) * sizeof(*tmp));
-	targets = tmp;
+	targets = realloc(targets, (target_cnt + 1) * sizeof(*targets));
 	targets[target_cnt] = (struct cuda_bpf_target){ .pid = pid, .required = required };
 	target_cnt++;
-	return 0;
 }
 
 static void free_binary(struct cuda_bpf_binary *bin)
@@ -118,12 +113,9 @@ static int discover_binary(struct cuda_bpf_target *target, const struct vma_info
 	};
 
 	size_t selected_cnt = 0;
-	/* Scan past the name table to catch selected IDs missing from the generated catalog. */
-	for (int cbid = 0; cbid < max(cbid_cnt, CUDA_BPF_CBID_SCAN_LIMIT); cbid++) {
+	for (int cbid = 0; cbid < cbid_cnt; cbid++) {
 		if (cuda_api_category(domain, cbid) == CUDA_CAT_OTHER)
 			continue;
-		if (cbid >= cbid_cnt || !cbid_names[cbid])
-			BUG("cuda-bpf: selected cbid %d has no name for %s\n", cbid, vma->vma_name);
 		names[selected_cnt] = cbid_names[cbid];
 		bin.cookies[selected_cnt] = ((u64)kind << 32) | cbid;
 		selected_cnt++;
@@ -205,27 +197,19 @@ static int discover_target(struct cuda_bpf_target *target)
 int cuda_bpf_prepare(void)
 {
 	int err;
-	for (int i = 0; i < env.cuda_bpf_pid_cnt; i++) {
-		err = add_target(env.cuda_bpf_pids[i], true);
-		if (err)
-			goto fail;
-	}
+	for (int i = 0; i < env.cuda_bpf_pid_cnt; i++)
+		add_target(env.cuda_bpf_pids[i], true);
 	if (env.cuda_bpf_discovery == CUDA_DISCOVER_SMI) {
 		/* An empty nvidia-smi list is valid. Explicit PIDs still go through discovery. */
 		ensure_nv_smi_pids();
-		for (int i = 0; i < env.nv_smi_pid_cnt; i++) {
-			err = add_target(env.nv_smi_pids[i], true);
-			if (err)
-				goto fail;
-		}
+		for (int i = 0; i < env.nv_smi_pid_cnt; i++)
+			add_target(env.nv_smi_pids[i], true);
 	} else if (env.cuda_bpf_discovery == CUDA_DISCOVER_PROC) {
 		int *pid;
 		wprof_for_each(proc, pid) {
 			if (!process_has_libcuda(*pid))
 				continue;
-			err = add_target(*pid, false);
-			if (err)
-				goto fail;
+			add_target(*pid, false);
 		}
 	}
 
