@@ -40,7 +40,6 @@ The first line contains session metadata. Example:
   "capture_requests": true,
   "capture_scx": false,
   "capture_cuda": false,
-  "capture_cuda_bpf": false,
   "capture_pystacks": false,
   "capture_pytrace": false,
   "capture_pytorch": false,
@@ -69,7 +68,6 @@ The first line contains session metadata. Example:
 | `capture_requests`  | bool            | Whether request tracing was enabled                                    |
 | `capture_scx`       | bool            | Whether sched-ext events were captured                                 |
 | `capture_cuda`      | bool            | Whether CUPTI CUDA activity was captured                               |
-| `capture_cuda_bpf`  | bool            | Whether BPF CUDA host API tracing was enabled                          |
 | `capture_pystacks`  | bool            | Whether Python stack traces were captured                              |
 | `capture_pytrace`   | bool            | Whether Python function tracing was captured                           |
 | `capture_pytorch`   | bool            | Whether PyTorch RecordFunction tracing was captured                    |
