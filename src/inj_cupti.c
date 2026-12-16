@@ -426,6 +426,27 @@ static int handle_cupti_record(CUpti_Activity *rec)
 			case CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxGetState:
 			case CUPTI_DRIVER_TRACE_CBID_cuCtxGetCurrent:
 			case CUPTI_DRIVER_TRACE_CBID_cuKernelGetAttribute:
+			case CUPTI_DRIVER_TRACE_CBID_cuDeviceGetAttribute:
+			case CUPTI_DRIVER_TRACE_CBID_cuCtxGetDevice:
+			case CUPTI_DRIVER_TRACE_CBID_cuFuncGetAttribute:
+			case CUPTI_DRIVER_TRACE_CBID_cuEventQuery:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamQuery:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamQuery_ptsz:
+			case CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamIsCapturing:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamIsCapturing_ptsz:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_ptsz:
+			case CUPTI_DRIVER_TRACE_CBID_cuThreadExchangeStreamCaptureMode:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v2:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v2_ptsz:
+			case CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction:
+			case CUPTI_DRIVER_TRACE_CBID_cuFuncGetName:
+			case CUPTI_DRIVER_TRACE_CBID_cuKernelGetName:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v3:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v3_ptsz:
+			case CUPTI_DRIVER_TRACE_CBID_cuStreamGetGreenCtx:
+			case CUPTI_DRIVER_TRACE_CBID_cuCtxGetDevice_v2:
 				return -ENODATA;
 			default:
 				break;
@@ -438,6 +459,20 @@ static int handle_cupti_record(CUpti_Activity *rec)
 			case CUPTI_RUNTIME_TRACE_CBID_cudaPeekAtLastError_v3020:
 			case CUPTI_RUNTIME_TRACE_CBID_cudaGetDevice_v3020:
 			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamIsCapturing_v10000:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_v3020:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaEventQuery_v3020:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaPointerGetAttributes_v4000:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaDeviceGetAttribute_v5000:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_ptsz_v7000:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags_v7000:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v10010:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_ptsz_v10010:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaThreadExchangeStreamCaptureMode_v10010:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaGetFuncBySymbol_v11000:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v2_v11030:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v2_ptsz_v11030:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v12030:
+			case CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_ptsz_v12030:
 				return -ENODATA;
 			default:
 				break;
