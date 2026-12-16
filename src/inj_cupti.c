@@ -23,6 +23,8 @@
 
 static CUptiResult (*cupti_activity_enable)(CUpti_ActivityKind kind);
 static CUptiResult (*cupti_activity_disable)(CUpti_ActivityKind kind);
+static CUptiResult (*cupti_activity_enable_driver_api)(CUpti_CallbackId cbid, uint8_t enable);
+static CUptiResult (*cupti_activity_enable_runtime_api)(CUpti_CallbackId cbid, uint8_t enable);
 static CUptiResult (*cupti_activity_register_callbacks)(CUpti_BuffersCallbackRequestFunc, CUpti_BuffersCallbackCompleteFunc);
 static CUptiResult (*cupti_activity_flush_all)(uint32_t flag);
 static CUptiResult (*cupti_activity_get_next_record)(uint8_t *buffer, size_t validBufferSizeBytes, CUpti_Activity **record);
@@ -301,6 +303,57 @@ static bool rec_within_session(u64 rec_start_ts, u64 rec_end_ts, u64 sess_start_
 		return false;
 	return true;
 }
+
+/* keep in sync with the API calls ignored in handle_cupti_record() */
+static const CUpti_CallbackId cupti_driver_skip_cbids[] = {
+	CUPTI_DRIVER_TRACE_CBID_cuPointerGetAttribute,
+	CUPTI_DRIVER_TRACE_CBID_cuPointerGetAttributes,
+	CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxGetState,
+	CUPTI_DRIVER_TRACE_CBID_cuCtxGetCurrent,
+	CUPTI_DRIVER_TRACE_CBID_cuKernelGetAttribute,
+	CUPTI_DRIVER_TRACE_CBID_cuDeviceGetAttribute,
+	CUPTI_DRIVER_TRACE_CBID_cuCtxGetDevice,
+	CUPTI_DRIVER_TRACE_CBID_cuFuncGetAttribute,
+	CUPTI_DRIVER_TRACE_CBID_cuEventQuery,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamQuery,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamQuery_ptsz,
+	CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamIsCapturing,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamIsCapturing_ptsz,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_ptsz,
+	CUPTI_DRIVER_TRACE_CBID_cuThreadExchangeStreamCaptureMode,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v2,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v2_ptsz,
+	CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction,
+	CUPTI_DRIVER_TRACE_CBID_cuFuncGetName,
+	CUPTI_DRIVER_TRACE_CBID_cuKernelGetName,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v3,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamGetCaptureInfo_v3_ptsz,
+	CUPTI_DRIVER_TRACE_CBID_cuStreamGetGreenCtx,
+	CUPTI_DRIVER_TRACE_CBID_cuCtxGetDevice_v2,
+};
+
+static const CUpti_CallbackId cupti_runtime_skip_cbids[] = {
+	CUPTI_RUNTIME_TRACE_CBID_cudaGetLastError_v3020,
+	CUPTI_RUNTIME_TRACE_CBID_cudaPeekAtLastError_v3020,
+	CUPTI_RUNTIME_TRACE_CBID_cudaGetDevice_v3020,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamIsCapturing_v10000,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_v3020,
+	CUPTI_RUNTIME_TRACE_CBID_cudaEventQuery_v3020,
+	CUPTI_RUNTIME_TRACE_CBID_cudaPointerGetAttributes_v4000,
+	CUPTI_RUNTIME_TRACE_CBID_cudaDeviceGetAttribute_v5000,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_ptsz_v7000,
+	CUPTI_RUNTIME_TRACE_CBID_cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags_v7000,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v10010,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_ptsz_v10010,
+	CUPTI_RUNTIME_TRACE_CBID_cudaThreadExchangeStreamCaptureMode_v10010,
+	CUPTI_RUNTIME_TRACE_CBID_cudaGetFuncBySymbol_v11000,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v2_v11030,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v2_ptsz_v11030,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_v12030,
+	CUPTI_RUNTIME_TRACE_CBID_cudaStreamGetCaptureInfo_ptsz_v12030,
+};
 
 static int handle_cupti_record(CUpti_Activity *rec)
 {
@@ -689,6 +742,9 @@ static bool cupti_lazy_init(void)
 			return false;
 	}
 
+	cupti_activity_enable_driver_api = dlsym(cupti_handle ?: RTLD_DEFAULT, "cuptiActivityEnableDriverApi");
+	cupti_activity_enable_runtime_api = dlsym(cupti_handle ?: RTLD_DEFAULT, "cuptiActivityEnableRuntimeApi");
+
 	cupti_phase = CUPTI_INITIALIZED;
 
 	return true;
@@ -769,6 +825,33 @@ static void cupti_enable_subscription(void)
 	cupti_subscr_enabled = true;
 }
 
+static void cupti_disable_spammy_apis(void)
+{
+	CUptiResult ret;
+
+	if (!cupti_activity_enable_driver_api || !cupti_activity_enable_runtime_api) {
+		vlog("CUPTI can't disable activity records of individual API calls.\n");
+		return;
+	}
+
+	for (int i = 0; i < ARRAY_SIZE(cupti_driver_skip_cbids); i++) {
+		ret = cupti_activity_enable_driver_api(cupti_driver_skip_cbids[i], 0);
+		if (ret != CUPTI_SUCCESS) {
+			vlog("Failed to disable CUPTI activity records of driver API %u: %d (%s)\n",
+			     cupti_driver_skip_cbids[i], ret, cupti_errstr(ret));
+		}
+	}
+	for (int i = 0; i < ARRAY_SIZE(cupti_runtime_skip_cbids); i++) {
+		ret = cupti_activity_enable_runtime_api(cupti_runtime_skip_cbids[i], 0);
+		if (ret != CUPTI_SUCCESS) {
+			vlog("Failed to disable CUPTI activity records of runtime API %u: %d (%s)\n",
+			     cupti_runtime_skip_cbids[i], ret, cupti_errstr(ret));
+		}
+	}
+
+	vlog("CUPTI activity records of spammy API calls disabled.\n");
+}
+
 int start_cupti_activities(void)
 {
 	CUptiResult ret;
@@ -837,6 +920,8 @@ int start_cupti_activities(void)
 		}
 		vlog("CUPTI activity kind '%s' activated successfully.\n", cupti_act_kind_str(kind));
 	}
+
+	cupti_disable_spammy_apis();
 
 	if (run_ctx->use_usdts)
 		cupti_enable_subscription();
