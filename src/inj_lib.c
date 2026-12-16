@@ -357,7 +357,7 @@ static void chunk_handoff(struct chunker *chunker, struct chunk *c)
  * for the worker to hand off. With no spare the current chunk just keeps growing
  * (overshoot, never blocks the tracee thread).
  */
-int chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
+void chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
 {
 	struct chunk_buf *full = NULL, *b;
 	bool rotated = false;
@@ -384,10 +384,12 @@ int chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
 	pthread_mutex_unlock(&chunker->append_lock);
 
 	if (!full)
-		return 0;
+		return;
 
 	pthread_mutex_lock(&chunker->flush_lock);
 	err = chunker_write_buf(chunker, full);
+	if (err)
+		elog("Failed to write out %s data buffer: %d\n", inj_feature_str(chunker->feature), err);
 
 	/*
 	 * handoff != NULL means the worker hasn't taken the previous chunk yet;
@@ -414,7 +416,6 @@ int chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
 	chunker->flushing = false;
 	pthread_cond_broadcast(&chunker->flush_condvar);
 	pthread_mutex_unlock(&chunker->append_lock);
-	return err;
 }
 
 /* Install a freshly received chunk fd (CHUNK_FD) as feature's next spare. Consumes fd. */
@@ -515,11 +516,7 @@ struct strpool *cuda_respool_strs;
 
 int cuda_dump_event(struct wcuda_event *e)
 {
-	int err = chunker_write(&cuda_chunker, e, sizeof(*e), e->ts);
-	if (err) {
-		elog("Failed to fwrite() CUDA event: %d\n", err);
-		return err;
-	}
+	chunker_write(&cuda_chunker, e, sizeof(*e), e->ts);
 	return 0;
 }
 
