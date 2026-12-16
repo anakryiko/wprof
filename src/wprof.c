@@ -87,8 +87,6 @@ const struct capture_feature capture_features[] = {
 	 offsetof(struct env, capture_scx), CFG_CAPTURE_SCX},
 	{"CUDA", "CUDA:", "capture_cuda", DEFAULT_CAPTURE_CUDA,
 	 offsetof(struct env, capture_cuda), CFG_CAPTURE_CUDA},
-	{"CUDA (BPF)", "CUDA (BPF):", "capture_cuda_bpf", DEFAULT_CAPTURE_CUDA_BPF,
-	 offsetof(struct env, capture_cuda_bpf), CFG_CAPTURE_CUDA_BPF},
 	{"Python stacks", "PyStacks:", "capture_pystacks", DEFAULT_CAPTURE_PYSTACKS,
 	 offsetof(struct env, capture_pystacks), CFG_CAPTURE_PYSTACKS},
 	{"Python function tracing", "PyTrace:", "capture_pytrace", DEFAULT_CAPTURE_PYTRACE,
@@ -183,6 +181,7 @@ const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra
 	case WEXTRA_REQ_CTXS:			return e->value ? "-f req-ctxs" : "-f no-req-ctxs";
 	case WEXTRA_REQ_TASKS:			return e->value ? "-f req-tasks" : "-f no-req-tasks";
 	case WEXTRA_REQ_RPC:			return e->value ? "-f req-rpc" : "-f no-req-rpc";
+	case WEXTRA_CUDA_BPF:			return e->value ? "-f cuda-bpf" : "-f no-cuda-bpf";
 	default:
 		BUG("unknown extra param kind %d\n", e->kind);
 	}
@@ -2703,6 +2702,7 @@ int main(int argc, char **argv)
 		enum tristate rec_req_tasks = DEFAULT_CAPTURE_REQ_TASKS;
 		enum tristate rec_req_rpc = DEFAULT_CAPTURE_REQ_RPC;
 		enum req_pmu_layer rec_req_pmu = DEFAULT_REQ_PMU_LAYER;
+		enum tristate rec_cuda_bpf = DEFAULT_CAPTURE_CUDA_BPF;
 		for (u64 i = 0; i < dump_hdr->extra_cnt; i++) {
 			struct wprof_extra_param *ep = wevent_extra_param(dump_hdr, i);
 			const char *val = ep->stroff ? wevent_str(dump_hdr, ep->stroff) : "";
@@ -2803,6 +2803,9 @@ int main(int argc, char **argv)
 			case WEXTRA_REQ_PMU:
 				rec_req_pmu = ep->value;
 				break;
+			case WEXTRA_CUDA_BPF:
+				rec_cuda_bpf = ep->value;
+				break;
 			case WEXTRA_METADATA:
 			case WEXTRA_STATS:
 			case WEXTRA_PMU:
@@ -2847,6 +2850,11 @@ int main(int argc, char **argv)
 			err = -EINVAL;
 			goto cleanup;
 		}
+		if (env.capture_cuda_bpf == TRUE && rec_cuda_bpf != TRUE) {
+			eprintf("replay: CUDA (BPF) requested, but not recorded in data dump!\n");
+			err = -EINVAL;
+			goto cleanup;
+		}
 		if (env.capture_req_ctxs == UNSET)
 			env.capture_req_ctxs = rec_req_ctxs;
 		if (env.capture_req_tasks == UNSET)
@@ -2855,6 +2863,8 @@ int main(int argc, char **argv)
 			env.capture_req_rpc = rec_req_rpc;
 		if (env.req_pmu_layer == REQ_PMU_UNSET)
 			env.req_pmu_layer = rec_req_pmu;
+		if (env.capture_cuda_bpf == UNSET)
+			env.capture_cuda_bpf = rec_cuda_bpf;
 
 		err = req_pmu_check_sched();
 		if (err)
@@ -3032,6 +3042,8 @@ int main(int argc, char **argv)
 		env.capture_req_rpc = DEFAULT_CAPTURE_REQ_RPC;
 	if (env.req_pmu_layer == REQ_PMU_UNSET)
 		env.req_pmu_layer = DEFAULT_REQ_PMU_LAYER;
+	if (env.capture_cuda_bpf == UNSET)
+		env.capture_cuda_bpf = DEFAULT_CAPTURE_CUDA_BPF;
 
 	err = req_pmu_check_sched();
 	if (err)

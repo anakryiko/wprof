@@ -268,6 +268,8 @@ static void collect_extras(struct persist_state *ps, struct wprof_extra_param **
 		add_extra(extras, cnt, WEXTRA_REQ_RPC, env.capture_req_rpc == TRUE);
 	if (env.req_pmu_layer != DEFAULT_REQ_PMU_LAYER)
 		add_extra(extras, cnt, WEXTRA_REQ_PMU, env.req_pmu_layer);
+	if (env.capture_cuda_bpf != DEFAULT_CAPTURE_CUDA_BPF)
+		add_extra(extras, cnt, WEXTRA_CUDA_BPF, env.capture_cuda_bpf == TRUE);
 
 	/* Persist built-in and user-provided metadata */
 	char hostname[256], uuid[UUID_STR_LEN];

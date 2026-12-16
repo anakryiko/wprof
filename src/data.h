@@ -51,7 +51,6 @@ enum cfg_feature_bit {
 	CFG_NO_WAKEUP		= 0x800, /* inverted (set = disabled) for backwards compat */
 	CFG_NO_TASK_LIFE	= 0x1000, /* inverted (set = disabled) for backwards compat */
 	CFG_NO_WQ		= 0x2000, /* inverted (set = disabled) for backwards compat */
-	CFG_CAPTURE_CUDA_BPF	= 0x4000,
 };
 
 struct wprof_data_cfg {
@@ -110,6 +109,7 @@ enum wprof_extra_param_kind {
 	WEXTRA_REQ_RPC			= 34,
 	WEXTRA_STOP_SPEC		= 35,
 	WEXTRA_CUDA_DEVICE		= 36,	/* bloboff: struct wcuda_device; not a CLI option */
+	WEXTRA_CUDA_BPF			= 37,
 };
 
 struct wprof_extra_param {
