@@ -174,7 +174,7 @@ static pthread_t worker_pthread;
 static pid_t inj_tid = -1;
 static void *stack = NULL;
 static int exit_fd = -1;
-static int chunk_handoff_efd = -1;	/* tracee threads bump this on chunk rotation to wake the worker */
+static int chunker_efd = -1;	/* tracee threads bump this on chunk rotation to wake the worker */
 static pid_t worker_tid; /* for clone() and futex() only */
 static int epoll_fd = -1;
 static int session_timer_fd = -1;
@@ -185,7 +185,7 @@ enum epoll_kind {
 	EK_EXIT,
 	EK_UDS,
 	EK_TIMER_SESSION,
-	EK_CHUNK_HANDOFF,		/* a chunker rotated; hand its completed chunk to wprof */
+	EK_CHUNKER,		/* a chunker rotated; hand its completed chunk to wprof */
 };
 
 static int epoll_add(int epoll_fd, int fd, __u32 epoll_events, enum epoll_kind kind)
@@ -326,6 +326,25 @@ out:
 	return err;
 }
 
+/* Hand a completed chunk off to wprof (CHUNK_DONE). */
+static void chunk_handoff(struct chunker *chunker, struct chunk *c)
+{
+	struct inj_msg msg = {
+		.kind = INJ_MSG_CHUNK_DONE,
+		.chunk_done = {
+			.feature = chunker->feature,
+			.end_ts = c->end_ts,
+			.byte_sz = c->byte_sz,
+			.event_cnt = c->event_cnt,
+		},
+	};
+	chunk_free(c);	/* no more tracee writes it: close */
+
+	/* best-effort: the chunk is on disk and wprof reads it by path regardless */
+	if (send(setup_ctx->uds_fd, &msg, sizeof(msg), MSG_NOSIGNAL) != sizeof(msg))
+		elog("Failed to send CHUNK_DONE for feature %s: %d\n", inj_feature_str(chunker->feature), -errno);
+}
+
 /*
  * The event write path runs on many tracee threads. A record is appended to the
  * active buffer under append_lock. The appender that finds it full swaps in the
@@ -389,7 +408,7 @@ int chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
 	pthread_mutex_unlock(&chunker->flush_lock);
 
 	if (rotated)
-		poke_eventfd(chunk_handoff_efd);	/* wake the worker to hand off the chunk */
+		poke_eventfd(chunker_efd);	/* wake the worker to hand off the chunk */
 
 	pthread_mutex_lock(&chunker->append_lock);
 	chunker->flushing = false;
@@ -440,23 +459,8 @@ static void chunkers_handoff(void)
 			continue;
 
 		struct chunk *c = atomic_xchg(&chunker->handoff, NULL);
-		if (!c)
-			continue;
-
-		struct inj_msg msg = {
-			.kind = INJ_MSG_CHUNK_DONE,
-			.chunk_done = {
-				.feature = chunker->feature,
-				.end_ts = c->end_ts,
-				.byte_sz = c->byte_sz,
-				.event_cnt = c->event_cnt,
-			},
-		};
-		chunk_free(c);	/* no more tracee writes it: close */
-
-		/* best-effort: the chunk is on disk and wprof reads it by path regardless */
-		if (send(setup_ctx->uds_fd, &msg, sizeof(msg), MSG_NOSIGNAL) != sizeof(msg))
-			elog("Failed to send CHUNK_DONE for feature %s: %d\n", inj_feature_str(chunker->feature), -errno);
+		if (c)
+			chunk_handoff(chunker, c);
 	}
 }
 
@@ -920,7 +924,7 @@ static int worker_thread_func(void *arg)
 		goto cleanup;
 	if ((err = epoll_add(epoll_fd, setup_ctx->uds_fd, EPOLLIN, EK_UDS)) < 0)
 		goto cleanup;
-	if ((err = epoll_add(epoll_fd, chunk_handoff_efd, EPOLLIN, EK_CHUNK_HANDOFF)) < 0)
+	if ((err = epoll_add(epoll_fd, chunker_efd, EPOLLIN, EK_CHUNKER)) < 0)
 		goto cleanup;
 
 	vlog("Waiting commands or exit signal...\n");
@@ -1050,8 +1054,8 @@ event_loop:
 			vlog("Worker thread received exit signal\n");
 			err = 0;
 			goto cleanup;
-		case EK_CHUNK_HANDOFF:
-			reset_eventfd(chunk_handoff_efd);
+		case EK_CHUNKER:
+			reset_eventfd(chunker_efd);
 			chunkers_handoff();
 			break;
 		default:
@@ -1075,7 +1079,7 @@ cleanup:
 	vlog("Worker thread exiting...\n");
 
 	zclose(exit_fd);
-	zclose(chunk_handoff_efd);
+	zclose(chunker_efd);
 	zclose(setup_ctx->uds_fd);
 	zclose(run_ctx_memfd);
 	zclose(epoll_fd);
@@ -1118,10 +1122,10 @@ static int start_worker_thread(void)
 	}
 
 	/* eventfd tracee threads bump on chunk rotation to wake the worker */
-	chunk_handoff_efd = eventfd(0, EFD_CLOEXEC);
-	if (chunk_handoff_efd < 0) {
+	chunker_efd = eventfd(0, EFD_CLOEXEC);
+	if (chunker_efd < 0) {
 		err = -errno;
-		elog("Failed to create chunk-rotation eventfd: %d\n", err);
+		elog("Failed to create chunker eventfd: %d\n", err);
 		goto err_out;
 	}
 
@@ -1172,7 +1176,7 @@ err_out:
 	if (stack && stack != MAP_FAILED)
 		(void)munmap(stack, WORKER_STACK_SIZE);
 	zclose(exit_fd);
-	zclose(chunk_handoff_efd);
+	zclose(chunker_efd);
 	return err;
 }
 
