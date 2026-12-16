@@ -263,9 +263,7 @@ static int pytrace_profile_callback(PyObject *obj, PyFrameObject *frame, int wha
 		.code_key = code_key,
 	};
 
-	int err = chunker_write(&pytrace_chunker, &ev, sizeof(ev), ts);
-	if (err)
-		elog("Failed to write PyTrace event: %d\n", err);
+	chunker_write(&pytrace_chunker, &ev, sizeof(ev), ts);
 	return 0;
 }
 

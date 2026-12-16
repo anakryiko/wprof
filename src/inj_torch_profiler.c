@@ -129,9 +129,7 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 		ev.rf_tid = fwd_tid ? -(s16)fwd_tid : (s16)*(const u64 *)(record_fn + RF_OFF_THREAD_ID);
 	}
 
-	int err = chunker_write(&torch_chunker, &ev, wpytorch_event_sz(&ev), ts);
-	if (err)
-		elog("Failed to write PyTorch event: %d\n", err);
+	chunker_write(&torch_chunker, &ev, wpytorch_event_sz(&ev), ts);
 
 	*(void **)ret_slot = NULL;
 	return ret_slot;
@@ -161,9 +159,7 @@ static void rf_end_cb(const void *record_fn, void *ctx)
 		.name_off = name_off < 0 ? 0 : name_off,
 	};
 
-	int err = chunker_write(&torch_chunker, &ev, wpytorch_event_sz(&ev), ts);
-	if (err)
-		elog("Failed to write PyTorch event: %d\n", err);
+	chunker_write(&torch_chunker, &ev, wpytorch_event_sz(&ev), ts);
 }
 
 /* ==================== RecordFunction trampoline ====================
