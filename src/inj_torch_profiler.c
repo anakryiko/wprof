@@ -25,7 +25,7 @@
  */
 
 /* Dump file state (own, not shared with inj_pytrace.c) */
-#define TORCH_DUMP_BUF_SZ (256 * 1024)
+#define TORCH_DUMP_BUF_SZ (64 * 1024)
 #define TORCH_DUMP_MAX_STRS_SZ (16 * 1024 * 1024)
 
 static struct chunker torch_chunker;	/* headerless event stream */

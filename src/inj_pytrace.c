@@ -72,7 +72,7 @@ static int py_version_minor;
 static bool pytrace_active;
 
 /* Dump file state */
-#define PYTRACE_DUMP_BUF_SZ (256 * 1024)
+#define PYTRACE_DUMP_BUF_SZ (64 * 1024)
 #define PYTRACE_DUMP_MAX_STRS_SZ (16 * 1024 * 1024)
 static struct chunker pytrace_chunker;	/* headerless event stream */
 static FILE *pytrace_respool_dump;	/* resource pool (header + code map + string pool), written at finalize */

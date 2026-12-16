@@ -95,36 +95,40 @@ struct chunk {
 };
 
 struct chunk_buf {
-	void *data;
+	struct chunk_buf *next;		/* link in the full queue or the free list */
+	struct chunk_buf *all_next;	/* link in the list of all buffers */
 	size_t len;
 	u64 event_cnt;
 	u64 max_ts;
+	char data[];
 };
 
 /*
- * Per-feature data-stream writer. In flight-recorder mode (run_ctx->fr_chunk_size
- * set) it rotates the current chunk onto a pre-received spare once it fills and
- * hands the completed chunk to the worker thread; otherwise it is a plain single
- * file. Event writes run on many tracee threads: they append records to the
- * active of two buffers under append_lock, and a filled buffer is written out to
- * the current chunk under flush_lock while appends go on into the other one. The
- * completed chunk is handed off as a single atomic pointer, so its stats travel
- * with it and no lock is shared with the worker.
+ * Per-feature data-stream writer. Event writes run on many tracee threads: each
+ * thread appends records to its own buffer, allocated on its first write, and
+ * once it's full queues it for the worker thread and takes an empty one from the
+ * free list, waiting for the worker if too many buffers are allocated already.
+ * The worker writes queued buffers out to the current chunk and returns them to
+ * the free list. In flight-recorder mode (run_ctx->fr_chunk_size set) the worker
+ * rotates the current chunk onto a pre-received spare once it fills and hands
+ * the completed chunk off to wprof; otherwise it is a plain single file.
  */
 struct chunker {
-	pthread_mutex_t append_lock;
-	struct chunk_buf *active;	/* buffer records are appended to */
-	struct chunk_buf *inactive;	/* buffer being written out (flushing), else empty */
-	bool flushing;
-	pthread_cond_t flush_condvar;	/* broadcast when flushing is cleared */
-	struct chunk_buf bufs[2];
-
-	pthread_mutex_t flush_lock __aligned(64);
 	enum inj_feature feature;
-	size_t buf_sz;			/* size of each record buffer */
+	int slot;			/* chunker_slot(feature) */
+	size_t buf_sz;			/* size of each record buffer, header included */
+
+	struct chunk_buf *full __aligned(64); /* full buffers queued for the worker (atomic) */
+	struct chunk_buf *all;		/* all allocated buffers (atomic) */
+	pthread_mutex_t free_lock;
+	pthread_cond_t free_condvar;	/* signaled per buffer returned to the free list, broadcast on draining */
+	struct chunk_buf *free;		/* empty buffers */
+	u32 extra_buf_cnt;		/* allocated buffers beyond one per thread */
+	bool draining;			/* session is ending: allocate instead of waiting for the worker */
+
+	/* worker only */
 	struct chunk *cur;		/* current chunk being written */
 	struct chunk *spare;		/* pre-received next chunk (CHUNK_FD), or NULL */
-	struct chunk *handoff;		/* completed chunk awaiting the worker (atomic), or NULL */
 	u64 total_event_cnt;		/* cumulative across chunks, for run_ctx stats */
 	u64 total_byte_sz;		/* cumulative across chunks, for run_ctx stats */
 } __aligned(64);
