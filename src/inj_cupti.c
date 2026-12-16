@@ -25,6 +25,7 @@ static CUptiResult (*cupti_activity_enable)(CUpti_ActivityKind kind);
 static CUptiResult (*cupti_activity_disable)(CUpti_ActivityKind kind);
 static CUptiResult (*cupti_activity_enable_driver_api)(CUpti_CallbackId cbid, uint8_t enable);
 static CUptiResult (*cupti_activity_enable_runtime_api)(CUpti_CallbackId cbid, uint8_t enable);
+static CUptiResult (*cupti_activity_enable_all_sync_records)(uint8_t enable);
 static CUptiResult (*cupti_activity_register_callbacks)(CUpti_BuffersCallbackRequestFunc, CUpti_BuffersCallbackCompleteFunc);
 static CUptiResult (*cupti_activity_flush_all)(uint32_t flag);
 static CUptiResult (*cupti_activity_get_next_record)(uint8_t *buffer, size_t validBufferSizeBytes, CUpti_Activity **record);
@@ -744,6 +745,7 @@ static bool cupti_lazy_init(void)
 
 	cupti_activity_enable_driver_api = dlsym(cupti_handle ?: RTLD_DEFAULT, "cuptiActivityEnableDriverApi");
 	cupti_activity_enable_runtime_api = dlsym(cupti_handle ?: RTLD_DEFAULT, "cuptiActivityEnableRuntimeApi");
+	cupti_activity_enable_all_sync_records = dlsym(cupti_handle ?: RTLD_DEFAULT, "cuptiActivityEnableAllSyncRecords");
 
 	cupti_phase = CUPTI_INITIALIZED;
 
@@ -852,6 +854,25 @@ static void cupti_disable_spammy_apis(void)
 	vlog("CUPTI activity records of spammy API calls disabled.\n");
 }
 
+static void cupti_disable_spammy_sync_records(void)
+{
+	CUptiResult ret;
+
+	if (!cupti_activity_enable_all_sync_records) {
+		vlog("CUPTI can't disable sync records of not ready event and stream queries.\n");
+		return;
+	}
+
+	ret = cupti_activity_enable_all_sync_records(0);
+	if (ret != CUPTI_SUCCESS) {
+		vlog("Failed to disable CUPTI sync records of not ready event and stream queries: %d (%s)\n",
+		     ret, cupti_errstr(ret));
+		return;
+	}
+
+	vlog("CUPTI sync records of not ready event and stream queries disabled.\n");
+}
+
 int start_cupti_activities(void)
 {
 	CUptiResult ret;
@@ -922,6 +943,7 @@ int start_cupti_activities(void)
 	}
 
 	cupti_disable_spammy_apis();
+	cupti_disable_spammy_sync_records();
 
 	if (run_ctx->use_usdts)
 		cupti_enable_subscription();
