@@ -174,7 +174,7 @@ static pthread_t worker_pthread;
 static pid_t inj_tid = -1;
 static void *stack = NULL;
 static int exit_fd = -1;
-static int chunker_efd = -1;	/* tracee threads bump this on chunk rotation to wake the worker */
+static int chunker_efd = -1;	/* tracee threads bump this on queueing a full buffer to wake the worker */
 static pid_t worker_tid; /* for clone() and futex() only */
 static int epoll_fd = -1;
 static int session_timer_fd = -1;
@@ -185,7 +185,7 @@ enum epoll_kind {
 	EK_EXIT,
 	EK_UDS,
 	EK_TIMER_SESSION,
-	EK_CHUNKER,		/* a chunker rotated; hand its completed chunk to wprof */
+	EK_CHUNKER,		/* a tracee thread queued a full buffer; write queued buffers out */
 };
 
 static int epoll_add(int epoll_fd, int fd, __u32 epoll_events, enum epoll_kind kind)
@@ -237,10 +237,19 @@ bool inj_exiting;
 /*
  * The active chunkers, one fixed slot per feature (chunker_slot()), so CHUNK_FD
  * can install a spare into the right one and the worker can walk them for
- * completed chunks. A feature that isn't set up leaves a NULL slot.
+ * queued buffers. A feature that isn't set up leaves a NULL slot.
  */
 #define INJ_CHUNKER_CNT 3
 static struct chunker *chunkers[INJ_CHUNKER_CNT];
+
+/* buffers beyond one per thread (queued, being written or free) before writers wait for the worker */
+#define CHUNKER_MAX_EXTRA_BUFS 1024
+
+/* the calling thread's current buffer for each chunker slot, allocated on its first write */
+static __thread struct chunk_buf *chunker_tbufs[INJ_CHUNKER_CNT];
+
+/* set in forked children, which don't inherit the worker that writes buffers out */
+static bool chunkers_disabled;
 
 static int chunker_slot(enum inj_feature feature)
 {
@@ -281,6 +290,7 @@ int chunker_init(struct chunker *chunker, int events_fd, enum inj_feature featur
 {
 	memset(chunker, 0, sizeof(*chunker));
 	chunker->feature = feature;
+	chunker->slot = chunker_slot(feature);
 	chunker->buf_sz = buf_sz;
 
 	/* data stream is headerless: records are written from offset 0 */
@@ -290,20 +300,15 @@ int chunker_init(struct chunker *chunker, int events_fd, enum inj_feature featur
 		elog("Failed to create initial data chunk (FD %d): %d\n", events_fd, err);
 		return err;
 	}
-	chunker->bufs[0].data = malloc(buf_sz);
-	chunker->bufs[1].data = malloc(buf_sz);
-	chunker->active = &chunker->bufs[0];
-	chunker->inactive = &chunker->bufs[1];
-	chunker->append_lock = (pthread_mutex_t)PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP;
-	pthread_mutex_init(&chunker->flush_lock, NULL);
-	pthread_cond_init(&chunker->flush_condvar, NULL);
-	chunkers[chunker_slot(feature)] = chunker;
+	pthread_mutex_init(&chunker->free_lock, NULL);
+	pthread_cond_init(&chunker->free_condvar, NULL);
+	chunkers[chunker->slot] = chunker;
 	return 0;
 }
 
 /*
  * Write buffer b out to the current chunk, account it (per chunk and in the
- * totals), and reset it for reuse. Caller holds flush_lock, or is exclusive.
+ * totals), and reset it for reuse. Worker only.
  */
 static int chunker_write_buf(struct chunker *chunker, struct chunk_buf *b)
 {
@@ -338,84 +343,88 @@ static void chunk_handoff(struct chunker *chunker, struct chunk *c)
 			.event_cnt = c->event_cnt,
 		},
 	};
-	chunk_free(c);	/* no more tracee writes it: close */
+	chunk_free(c);	/* nothing writes it anymore: close */
 
 	/* best-effort: the chunk is on disk and wprof reads it by path regardless */
 	if (send(setup_ctx->uds_fd, &msg, sizeof(msg), MSG_NOSIGNAL) != sizeof(msg))
 		elog("Failed to send CHUNK_DONE for feature %s: %d\n", inj_feature_str(chunker->feature), -errno);
 }
 
+/* Push b onto a lock-free list linked through *link; returns whether the list was empty. */
+static bool chunk_buf_push(struct chunk_buf **head, struct chunk_buf *b, struct chunk_buf **link)
+{
+	struct chunk_buf *old = __atomic_load_n(head, __ATOMIC_RELAXED);
+
+	do {
+		*link = old;
+	} while (!__atomic_compare_exchange_n(head, &old, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+	return !old;
+}
+
+static struct chunk_buf *chunker_alloc_buf(struct chunker *chunker)
+{
+	struct chunk_buf *b = malloc(chunker->buf_sz);
+
+	b->len = 0;
+	b->event_cnt = 0;
+	b->max_ts = 0;
+	chunk_buf_push(&chunker->all, b, &b->all_next);
+	return b;
+}
+
 /*
- * The event write path runs on many tracee threads. A record is appended to the
- * active buffer under append_lock. The appender that finds it full swaps in the
- * other (empty) buffer and writes the full one out under flush_lock, so other
- * appenders don't wait on the file write. If the other buffer is still being
- * written out (flushing), wait on flush_condvar for that write to finish.
- *
- * In flight-recorder mode (run_ctx->fr_chunk_size set), once the current chunk
- * fills and a spare is in hand, rotate onto it and publish the completed chunk
- * for the worker to hand off. With no spare the current chunk just keeps growing
- * (overshoot, never blocks the tracee thread).
+ * Return an empty buffer for the calling thread. On its first write (full is
+ * NULL) it is newly allocated. Otherwise queue the full buffer for the worker
+ * and return one from the free list, newly allocated, or, with
+ * CHUNKER_MAX_EXTRA_BUFS buffers beyond one per thread, the next one the worker
+ * returns. Once the session is ending (draining), allocate instead of waiting.
+ */
+static struct chunk_buf *chunker_next_buf(struct chunker *chunker, struct chunk_buf *full)
+{
+	struct chunk_buf *b;
+
+	if (!full)
+		return chunker_alloc_buf(chunker);
+
+	if (chunk_buf_push(&chunker->full, full, &full->next))
+		poke_eventfd(chunker_efd);
+
+	pthread_mutex_lock(&chunker->free_lock);
+	while (!chunker->free && !chunker->draining && chunker->extra_buf_cnt >= CHUNKER_MAX_EXTRA_BUFS)
+		pthread_cond_wait(&chunker->free_condvar, &chunker->free_lock);
+	b = chunker->free;
+	if (b)
+		chunker->free = b->next;
+	else
+		chunker->extra_buf_cnt++;
+	pthread_mutex_unlock(&chunker->free_lock);
+
+	return b ?: chunker_alloc_buf(chunker);
+}
+
+/*
+ * The event write path runs on many tracee threads. Each thread appends records
+ * to its own buffer and, once it's full, queues it for the worker to write out
+ * and continues in an empty one (see chunker_next_buf()).
  */
 void chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
 {
-	struct chunk_buf *full = NULL, *b;
-	bool rotated = false;
-	int err;
+	struct chunk_buf **tb, *b;
 
-	pthread_mutex_lock(&chunker->append_lock);
-	while (chunker->active->len + sz > chunker->buf_sz) {
-		if (chunker->flushing) {
-			pthread_cond_wait(&chunker->flush_condvar, &chunker->append_lock);
-			continue;
-		}
-		full = chunker->active;
-		chunker->active = chunker->inactive;
-		chunker->inactive = full;
-		chunker->flushing = true;
-		break;
+	if (chunkers_disabled)
+		return;
+
+	tb = &chunker_tbufs[chunker->slot];
+	b = *tb;
+	if (!b || b->len + sz > chunker->buf_sz - sizeof(*b)) {
+		b = chunker_next_buf(chunker, b);
+		*tb = b;
 	}
-	b = chunker->active;
 	memcpy(b->data + b->len, rec, sz);
 	b->len += sz;
 	b->event_cnt++;
 	if (ts > b->max_ts)
 		b->max_ts = ts;
-	pthread_mutex_unlock(&chunker->append_lock);
-
-	if (!full)
-		return;
-
-	pthread_mutex_lock(&chunker->flush_lock);
-	err = chunker_write_buf(chunker, full);
-	if (err)
-		elog("Failed to write out %s data buffer: %d\n", inj_feature_str(chunker->feature), err);
-
-	/*
-	 * handoff != NULL means the worker hasn't taken the previous chunk yet;
-	 * the load is racy (the worker clears it lock-free), which is fine -- a
-	 * stale "still pending" just delays this rotation and we overshoot. The
-	 * completed chunk is published as a single atomic store: its stats
-	 * travel with the pointer, so the worker reads them coherently.
-	 */
-	struct chunk *c = chunker->cur;
-	u64 chunk_size = run_ctx->fr_chunk_size;
-	if (chunk_size && c->byte_sz >= chunk_size &&
-	    chunker->spare && !atomic_load(&chunker->handoff)) {
-		atomic_store(&chunker->handoff, c);
-		chunker->cur = chunker->spare;
-		chunker->spare = NULL;
-		rotated = true;
-	}
-	pthread_mutex_unlock(&chunker->flush_lock);
-
-	if (rotated)
-		poke_eventfd(chunker_efd);	/* wake the worker to hand off the chunk */
-
-	pthread_mutex_lock(&chunker->append_lock);
-	chunker->flushing = false;
-	pthread_cond_broadcast(&chunker->flush_condvar);
-	pthread_mutex_unlock(&chunker->append_lock);
 }
 
 /* Install a freshly received chunk fd (CHUNK_FD) as feature's next spare. Consumes fd. */
@@ -440,74 +449,133 @@ static int chunker_install_spare(enum inj_feature feature, int fd)
 	}
 
 	/* wprof replenishes 1:1, so the spare is guaranteed NULL here */
-	pthread_mutex_lock(&chunker->flush_lock);
 	chunker->spare = c;
-	pthread_mutex_unlock(&chunker->flush_lock);
 	return 0;
 }
 
 /*
- * Worker thread: hand each completed chunk off to wprof (CHUNK_DONE). Lock-free
- * against the tracee writers: atomic-xchg the pointer to claim the chunk (NULL if
- * nothing is pending), then read its bundled stats (ordered by the xchg acquire).
+ * Worker thread: take all the queued buffers, write them out in the order they
+ * were queued, and return each to the free list once it's written. In
+ * flight-recorder mode (run_ctx->fr_chunk_size set), once the current chunk
+ * fills and a spare is in hand, rotate onto it and hand the completed chunk off.
+ * With no spare, or once the session has ended, the current chunk just keeps
+ * growing (overshoot).
  */
-static void chunkers_handoff(void)
+static void chunker_flush(struct chunker *chunker)
+{
+	struct chunk_buf *b, *next, *head = NULL;
+	u64 chunk_size = run_ctx->fr_chunk_size;
+	struct chunk *c;
+	int err;
+
+	/* the queue is newest first: reverse it */
+	for (b = atomic_xchg(&chunker->full, NULL); b; b = next) {
+		next = b->next;
+		b->next = head;
+		head = b;
+	}
+
+	for (b = head; b; b = next) {
+		next = b->next;
+
+		err = chunker_write_buf(chunker, b);
+		if (err)
+			elog("Failed to write out %s data buffer: %d\n", inj_feature_str(chunker->feature), err);
+
+		pthread_mutex_lock(&chunker->free_lock);
+		b->next = chunker->free;
+		chunker->free = b;
+		pthread_cond_signal(&chunker->free_condvar);
+		pthread_mutex_unlock(&chunker->free_lock);
+
+		c = chunker->cur;
+		if (chunk_size && !session_ended && c->byte_sz >= chunk_size && chunker->spare) {
+			chunker->cur = chunker->spare;
+			chunker->spare = NULL;
+			chunk_handoff(chunker, c);
+		}
+	}
+}
+
+static void chunkers_flush(void)
 {
 	for (int i = 0; i < INJ_CHUNKER_CNT; i++) {
 		struct chunker *chunker = chunkers[i];
 
-		if (!chunker)
-			continue;
-
-		struct chunk *c = atomic_xchg(&chunker->handoff, NULL);
-		if (c)
-			chunk_handoff(chunker, c);
+		if (chunker)
+			chunker_flush(chunker);
 	}
 }
 
 /*
- * Write out the active buffer and close the current chunk (plus any spare /
- * undrained completed chunk). Called on the worker thread once the feature's
- * event source is stopped and its callbacks are drained, so no tracee thread
- * writes and no handoff races -- this is worker-exclusive and needs no lock.
+ * Session end: let writers allocate buffers instead of waiting for the worker,
+ * which from here on waits for them to leave the features' callbacks, and write
+ * out what is queued so far. Worker only.
+ */
+static void chunkers_drain(void)
+{
+	for (int i = 0; i < INJ_CHUNKER_CNT; i++) {
+		struct chunker *chunker = chunkers[i];
+
+		if (!chunker || !chunker->cur)
+			continue;
+
+		pthread_mutex_lock(&chunker->free_lock);
+		chunker->draining = true;
+		pthread_cond_broadcast(&chunker->free_condvar);
+		pthread_mutex_unlock(&chunker->free_lock);
+
+		chunker_flush(chunker);
+	}
+}
+
+/*
+ * Write out the queued buffers and threads' partially filled ones, free all
+ * buffers, and close the current chunk (plus any spare). Called on the worker
+ * thread once the feature's event source is stopped and its callbacks are
+ * drained, so no tracee thread writes -- this is worker-exclusive.
  */
 int chunker_finalize(struct chunker *chunker)
 {
+	struct chunk_buf *b, *next;
+	int err = 0, ret;
+
 	if (!chunker->cur)
 		return 0;
 
-	/*
-	 * A completed chunk the worker never drained is still on disk and owned by
-	 * wprof (which reads it by path at merge), so just release it here. The spare
-	 * was never written; drop it too.
-	 */
-	if (chunker->handoff) {
-		chunk_free(chunker->handoff);
-		chunker->handoff = NULL;
-	}
+	chunker_flush(chunker);
+
+	/* the spare was never written; drop it */
 	if (chunker->spare) {
 		chunk_free(chunker->spare);
 		chunker->spare = NULL;
 	}
 
-	int err = chunker_write_buf(chunker, chunker->active);
-	if (err)
-		elog("Failed to write out %s data buffer: %d\n", inj_feature_str(chunker->feature), err);
+	for (b = chunker->all; b; b = next) {
+		next = b->all_next;
+		if (b->len > 0) {
+			ret = chunker_write_buf(chunker, b);
+			if (ret) {
+				elog("Failed to write out %s data buffer: %d\n", inj_feature_str(chunker->feature), ret);
+				err = err ?: ret;
+			}
+		}
+		free(b);
+	}
+	chunker->all = NULL;
+	chunker->free = NULL;
 
 	fsync(chunker->cur->fd);
 	chunk_free(chunker->cur);
 	chunker->cur = NULL;
-	free(chunker->bufs[0].data);
-	free(chunker->bufs[1].data);
-	pthread_mutex_destroy(&chunker->append_lock);
-	pthread_mutex_destroy(&chunker->flush_lock);
-	pthread_cond_destroy(&chunker->flush_condvar);
+	pthread_mutex_destroy(&chunker->free_lock);
+	pthread_cond_destroy(&chunker->free_condvar);
 	return err;
 }
 
 /* ==================== CUDA event dump ==================== */
 
-#define CUDA_DUMP_BUF_SZ (256 * 1024)
+#define CUDA_DUMP_BUF_SZ (64 * 1024)
 static struct chunker cuda_chunker;
 static FILE *cuda_respool_dump;		/* resource pool (header + string pool), written at finalize */
 
@@ -630,6 +698,8 @@ static int handle_session_end(void)
 	if (session_ended)
 		return 0;
 	session_ended = true;
+
+	chunkers_drain();
 
 	/*
 	 * Finalize PyTorch before PyTrace: PyTorch teardown doesn't need the GIL,
@@ -1053,7 +1123,7 @@ event_loop:
 			goto cleanup;
 		case EK_CHUNKER:
 			reset_eventfd(chunker_efd);
-			chunkers_handoff();
+			chunkers_flush();
 			break;
 		default:
 			elog("Unrecognized epoll event from FD %d, exiting...\n", evs[i].data.fd);
@@ -1118,7 +1188,7 @@ static int start_worker_thread(void)
 		goto err_out;
 	}
 
-	/* eventfd tracee threads bump on chunk rotation to wake the worker */
+	/* eventfd tracee threads bump on queueing a full buffer to wake the worker */
 	chunker_efd = eventfd(0, EFD_CLOEXEC);
 	if (chunker_efd < 0) {
 		err = -errno;
@@ -1240,10 +1310,11 @@ static void inj_atexit(void)
  * /dev/null (the parent keeps its own fds, so it is unaffected). Also forget the
  * worker thread, which is not inherited across fork, so the destructor's
  * stop_worker_thread() no-ops instead of signaling the parent's worker through
- * the shared eventfd or hanging on the clone futex. Only async-signal-safe
- * operations are allowed here. (A child can still inherit the PyTorch string
- * pool lock held and deadlock on its first RecordFunction op -- child-only, no
- * parent corruption.)
+ * the shared eventfd or hanging on the clone futex, and stop chunkers from
+ * recording, as there is no worker to write their buffers out. Only
+ * async-signal-safe operations are allowed here. (A child can still inherit the
+ * PyTorch string pool lock held and deadlock on its first RecordFunction op --
+ * child-only, no parent corruption.)
  */
 static void inj_atfork_child(void)
 {
@@ -1261,6 +1332,7 @@ static void inj_atfork_child(void)
 
 	worker_pthread = 0;
 	inj_tid = -1;
+	chunkers_disabled = true;
 }
 
 /*
