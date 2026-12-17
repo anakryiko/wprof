@@ -134,6 +134,8 @@ struct chunker {
 } __aligned(64);
 
 int chunker_init(struct chunker *chunker, int events_fd, enum inj_feature feature, size_t buf_sz);
+void *chunker_reserve(struct chunker *chunker, size_t sz, u64 ts);
+void chunker_trim(struct chunker *chunker, size_t sz);
 void chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts);
 int chunker_finalize(struct chunker *chunker);
 
