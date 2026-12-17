@@ -24,5 +24,6 @@ const struct tracee_info *tracee_info(const struct tracee_state *tracee);
 
 /* GNU build-id (lowercase hex) of the embedded libwprofinj.so, or "unknown". Cached. */
 const char *wprof_injectee_build_id(void);
+const char *wprof_injectee_path(void);
 
 #endif /* __INJECT_H_ */

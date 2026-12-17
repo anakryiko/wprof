@@ -46,6 +46,9 @@
 struct inj_setup_ctx *setup_ctx;
 struct inj_run_ctx *run_ctx;
 
+extern char __ehdr_start[] __attribute__((visibility("hidden")));
+extern char _end[] __attribute__((visibility("hidden")));
+
 /*
  * Live dump fds, redirected to /dev/null in a forked child (see inj_atfork_child).
  * Tracked on the worker thread at session setup/teardown; read in the atfork
@@ -790,6 +793,8 @@ static int handle_msg(struct inj_msg *msg, int *fds, int fd_cnt)
 			elog("Failed to mmap() provided run_ctx: %d\n", err);
 			return err;
 		}
+		run_ctx->lib_start = (u64)__ehdr_start;
+		run_ctx->lib_end = (u64)_end;
 
 		vlog("Log setup completed successfully! wprof PID is %d. wprofinj TID %d PID %d REAL PID %d\n",
 		     setup_ctx->parent_pid, gettid(), getpid(), setup_ctx->tracee_pid);

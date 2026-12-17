@@ -3377,12 +3377,7 @@ int main(int argc, char **argv)
 
 	if (env.injectee_cnt > 0) {
 		injmgr_deactivate();
-		/*
-		 * If we capture CUDA stack traces, we want libwprofinj.so to be loaded during
-		 * stack symbolization, so we'll perform final retraction later.
-		 */
-		if (!(env.requested_stack_traces & ST_CUDA))
-			injmgr_retract();
+		injmgr_retract();
 	}
 
 	wprintf("Draining...\n");
@@ -3467,10 +3462,6 @@ int main(int argc, char **argv)
 	}
 
 	pysym_free();
-
-	/* we delayed ptrace retraction to symbolize libwprofinj.so stacks */
-	if ((env.requested_stack_traces & ST_CUDA) && env.injectee_cnt > 0)
-		injmgr_retract();
 
 	{
 		fflush(workers[0].dump);

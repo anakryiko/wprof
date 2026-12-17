@@ -127,6 +127,7 @@ int injmgr_attach_usdts(struct bpf_state *st, struct bpf_program *prog);
 void injmgr_deactivate(void);
 void injmgr_retract(void);
 void injmgr_teardown(void);
+const struct inj_run_ctx *injmgr_find_ctx(int pid);
 
 /*
  * Per-feature detection (cuda.c / pytrace.c): inspect a candidate PID and report

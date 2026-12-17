@@ -376,6 +376,10 @@ static int rf_tramp_install(void)
 	tramp_start_fn = mem + (rf_tramp_rf_start - rf_tramp_start);
 	tramp_end_fn = mem + (rf_tramp_rf_end - rf_tramp_start);
 
+	run_ctx->tramp_start = (u64)mem;
+	run_ctx->tramp_end = (u64)mem + code_sz;
+	run_ctx->tramp_src = (u64)rf_tramp_start;
+
 	return 0;
 }
 

@@ -966,3 +966,14 @@ void injmgr_teardown(void)
 		inj->tracee = NULL;
 	}
 }
+
+const struct inj_run_ctx *injmgr_find_ctx(int pid)
+{
+	for (int i = 0; i < env.injectee_cnt; i++) {
+		struct injectee *inj = &env.injectees[i];
+
+		if (inj->pid == pid)
+			return inj->ctx;
+	}
+	return NULL;
+}
