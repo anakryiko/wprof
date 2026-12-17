@@ -159,14 +159,14 @@ struct wpytorch_data_hdr {
 
 /*
  * RecordFunction (pytorch) event: an op entry/exit. Pytorch is the high-volume
- * stream, so the record is kept compact -- just a tid and the op name offset.
+ * stream, so the record is kept compact -- just a tid and the op name.
  *
  * Records are variable-sized (see wpytorch_event_sz()): ENTRY_SEQ and
- * ENTRY_EXT records carry the autograd fields after name_off (seq_nr is 0
- * in ENTRY_EXT of an op without one), ENTRY_EXT then its extension (see
- * struct wpytorch_entry_ext), padded to 8 bytes. All others end right
- * after name_off. seq_nr and rf_tid must only be accessed if
- * wpytorch_has_seq().
+ * ENTRY_EXT records carry the autograd fields after name_len (seq_nr is 0
+ * in ENTRY_EXT of an op without one), all others end right after name_len.
+ * The op name follows, NUL-terminated and zero-padded to 8 bytes, and in
+ * ENTRY_EXT then its extension (see struct wpytorch_entry_ext), padded to 8
+ * bytes. seq_nr and rf_tid must only be accessed if wpytorch_has_seq().
  *
  * WPYTORCH_ENTRY_SEQ is the ENTRY of an op that has an autograd sequence number.
  * A forward op gets the recording thread's current sequence number; the backward
@@ -185,7 +185,7 @@ struct wpytorch_event {
 	u64 ts;
 	u32 tid;
 	u8  what:8;		/* enum wpytorch_what */
-	u32 name_off:24;	/* op name offset into the string table */
+	u32 name_len:24;	/* op name length, without the NUL */
 
 	/* WPYTORCH_ENTRY_SEQ and WPYTORCH_ENTRY_EXT only, packed into one u64 */
 	u64 seq_nr:48;		/* autograd sequence number */
@@ -198,8 +198,14 @@ _Static_assert(sizeof(struct wpytorch_event) == 24, "seq_nr and rf_tid must pack
 #define WPYTORCH_EVENT_SEQ_SZ	sizeof(struct wpytorch_event)
 #define WPYTORCH_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ - sizeof(u64))
 
-#define WPYTORCH_MAX_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ + sizeof(struct wpytorch_entry_ext) +			\
-				 sizeof(struct wpytorch_comms) + WPYTORCH_INPUTS_MAX_SZ + WPYTORCH_COMMS_SPLITS_MAX_SZ + 8)
+/* op name bytes at most, NUL included; longer names are cut short to end with "..." */
+#define WPYTORCH_NAME_MAX_SZ	8192
+
+/* ENTRY_EXT extension, padded */
+#define WPYTORCH_MAX_EXT_SZ	(sizeof(struct wpytorch_entry_ext) + sizeof(struct wpytorch_comms) +			\
+				 WPYTORCH_INPUTS_MAX_SZ + WPYTORCH_COMMS_SPLITS_MAX_SZ + 8)
+
+#define WPYTORCH_MAX_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ + WPYTORCH_NAME_MAX_SZ + WPYTORCH_MAX_EXT_SZ)
 
 static inline bool wpytorch_has_ext(const struct wpytorch_event *e)
 {
@@ -211,9 +217,25 @@ static inline bool wpytorch_has_seq(const struct wpytorch_event *e)
 	return e->what == WPYTORCH_ENTRY_SEQ || (e->what == WPYTORCH_ENTRY_EXT && e->seq_nr != 0);
 }
 
+static inline size_t wpytorch_event_hdr_sz(const struct wpytorch_event *e)
+{
+	return e->what == WPYTORCH_ENTRY_SEQ || e->what == WPYTORCH_ENTRY_EXT ? WPYTORCH_EVENT_SEQ_SZ : WPYTORCH_EVENT_SZ;
+}
+
+/* name with its NUL and padding */
+static inline size_t wpytorch_name_sz(u32 name_len)
+{
+	return (name_len + 1 + 7) & ~7UL;
+}
+
+static inline const char *wpytorch_event_name(const struct wpytorch_event *e)
+{
+	return (const void *)e + wpytorch_event_hdr_sz(e);
+}
+
 static inline const struct wpytorch_entry_ext *wpytorch_entry_ext(const struct wpytorch_event *e)
 {
-	return (const void *)e + WPYTORCH_EVENT_SEQ_SZ;
+	return (const void *)e + WPYTORCH_EVENT_SEQ_SZ + wpytorch_name_sz(e->name_len);
 }
 
 /* fixed-size data of parts */
@@ -244,11 +266,18 @@ static inline size_t wpytorch_entry_ext_sz(const struct wpytorch_entry_ext *in)
 	return sz;
 }
 
+/* extension with its padding */
+static inline size_t wpytorch_entry_ext_padded_sz(const struct wpytorch_entry_ext *ext)
+{
+	return (wpytorch_entry_ext_sz(ext) + 7) & ~7UL;
+}
+
 static inline size_t wpytorch_event_sz(const struct wpytorch_event *e)
 {
+	size_t sz = wpytorch_event_hdr_sz(e) + wpytorch_name_sz(e->name_len);
 	if (wpytorch_has_ext(e))
-		return (WPYTORCH_EVENT_SEQ_SZ + wpytorch_entry_ext_sz(wpytorch_entry_ext(e)) + 7) & ~7UL;
-	return e->what == WPYTORCH_ENTRY_SEQ ? WPYTORCH_EVENT_SEQ_SZ : WPYTORCH_EVENT_SZ;
+		sz += wpytorch_entry_ext_padded_sz(wpytorch_entry_ext(e));
+	return sz;
 }
 
 static inline const char *wpytorch_str(struct wpytorch_data_hdr *hdr, u32 off)

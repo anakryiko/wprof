@@ -962,7 +962,7 @@ int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event 
 	dst->ts = e->ts;
 	dst->sz = WEVENT_RF_SZ;
 	dst->kind = (e->what == WPYTORCH_EXIT) ? EV_PYTORCH_EXIT : EV_PYTORCH_ENTRY;
-	dst->rf.name_stroff = e->name_off ? persist_stroff(ps, strs + e->name_off) : 0;
+	dst->rf.name_stroff = persist_stroff(ps, wpytorch_event_name(e));
 	dst->rf.fwd_task_id = 0;
 	dst->rf.seq_nr = 0;
 
@@ -975,7 +975,7 @@ int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event 
 	 * over to the data file's string table.
 	 */
 	if (wpytorch_has_ext(e)) {
-		size_t in_sz = wpytorch_event_sz(e) - WPYTORCH_EVENT_SEQ_SZ;
+		size_t in_sz = wpytorch_entry_ext_padded_sz(wpytorch_entry_ext(e));
 
 		memcpy(&dst->rf.ext, wpytorch_entry_ext(e), in_sz);
 		dst->flags |= WEF_PYTORCH_EXT;

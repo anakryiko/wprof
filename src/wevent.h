@@ -331,7 +331,7 @@ struct wevent {
 
 #define WEVENT_RF_SZ offsetofend(struct wevent, rf.name_stroff)
 #define WEVENT_RF_SEQ_SZ offsetofend(struct wevent, rf.seq_nr)
-#define WEVENT_RF_MAX_SZ (WEVENT_RF_SEQ_SZ + WPYTORCH_MAX_EVENT_SZ - WPYTORCH_EVENT_SEQ_SZ)
+#define WEVENT_RF_MAX_SZ (WEVENT_RF_SEQ_SZ + WPYTORCH_MAX_EXT_SZ)
 
 static inline bool wevent_pytorch_has_seq(const struct wevent *e)
 {
