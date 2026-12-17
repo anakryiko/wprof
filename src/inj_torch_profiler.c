@@ -109,16 +109,13 @@ static bool torch_layout_seen;			/* a tensor passed the layout check */
 /*
  * Per thread, allocated on its first op with inputs or comms and freed at
  * session end: an op's inputs are encoded in one pass, into a region per input
- * payload, then packed into rec after struct wpytorch_entry_ext, along with its
+ * payload, then packed into ext after struct wpytorch_entry_ext, along with its
  * comms.
  */
 struct torch_ext_buf {
 	struct torch_ext_buf *next;		/* link in the list of all buffers */
 	u8 regions[NR_INPUT_PAYLOADS][WPYTORCH_INPUTS_MAX_SZ];
-	union {
-		struct wpytorch_event ev;
-		u8 raw[WPYTORCH_MAX_EVENT_SZ];
-	} rec;
+	u8 ext[WPYTORCH_MAX_EXT_SZ] __aligned(8);
 };
 
 static __thread struct torch_ext_buf *torch_ext_tbuf;
@@ -596,7 +593,7 @@ static const struct param_comms_debug_info *(*debug_info_get)(uintptr_t kind);
 
 static bool torch_comms;			/* comms captured */
 static uintptr_t torch_comms_kind;		/* c10::DebugInfoKind::PARAM_COMMS_INFO */
-static u32 torch_comms_name_off;		/* "record_param_comms" in the string pool */
+static const char torch_comms_op[] = "record_param_comms";
 static bool torch_comms_broken;			/* layout check failed, comms no longer captured */
 static bool torch_comms_seen;			/* an op passed the layout check */
 
@@ -737,16 +734,15 @@ static void enc_splits(struct enc *w, const s64 *elems, u64 cnt)
 }
 
 /*
- * Returns ev extended with the op's inputs and, if comms is set, its comms, as
- * a per-thread ENTRY_EXT record (see struct wpytorch_entry_ext), or ev itself
- * if there is nothing to extend it with.
+ * Returns the op's inputs and, if comms is set, its comms, as a per-thread
+ * ENTRY_EXT extension (see struct wpytorch_entry_ext), padded to 8 bytes, or
+ * NULL if there is nothing to extend its record with.
  */
-static const struct wpytorch_event *rf_encode_ext(const void *record_fn, const struct wpytorch_event *ev, bool comms)
+static const struct wpytorch_entry_ext *rf_encode_ext(const void *record_fn, bool comms)
 {
 	struct enc w[NR_WPYTORCH_PAYLOADS];
 	enum wpytorch_part parts = 0;
 	struct wpytorch_entry_ext *ext;
-	struct wpytorch_event *rec;
 	struct wpytorch_comms c;
 	struct comms_splits sp;
 	u8 *p;
@@ -756,13 +752,9 @@ static const struct wpytorch_event *rf_encode_ext(const void *record_fn, const s
 	if (torch_inputs && rf_encode_inputs(record_fn, w))
 		parts |= torch_inputs;
 	if (parts == 0)
-		return ev;
+		return NULL;
 
-	/* seq_nr and rf_tid stay 0 if the op has no sequence number */
-	rec = &torch_ext_buf()->rec.ev;
-	*rec = *ev;
-	rec->what = WPYTORCH_ENTRY_EXT;
-	ext = (void *)rec + WPYTORCH_EVENT_SEQ_SZ;
+	ext = (void *)torch_ext_buf()->ext;
 	*ext = (struct wpytorch_entry_ext){ .parts = parts };
 	/* COMMS is the only part with fixed-size data, which goes right after the header */
 	if (parts & WPYTORCH_PART_COMMS)
@@ -784,8 +776,50 @@ static const struct wpytorch_event *rf_encode_ext(const void *record_fn, const s
 		ext->lens[WPYTORCH_PAYLOAD_SPLITS] = s->len;
 		p += s->len;
 	}
-	memset(p, 0, (void *)rec + wpytorch_event_sz(rec) - (void *)p);
-	return rec;
+	memset(p, 0, (void *)ext + wpytorch_entry_ext_padded_sz(ext) - (void *)p);
+	return ext;
+}
+
+/* 8-byte loads and stores, the last ones overlapping, like the kernel's memcpy_orig() */
+static void name_copy(void *dst, const char *src, u32 len)
+{
+	if (len >= 8) {
+		for (u32 i = 0; i + 8 < len; i += 8)
+			put_unaligned_u64(dst + i, get_unaligned_u64(src + i));
+		put_unaligned_u64(dst + len - 8, get_unaligned_u64(src + len - 8));
+	} else if (len >= 4) {
+		put_unaligned_u32(dst, get_unaligned_u32(src));
+		put_unaligned_u32(dst + len - 4, get_unaligned_u32(src + len - 4));
+	} else {
+		for (u32 i = 0; i < len; i++)
+			((char *)dst)[i] = src[i];
+	}
+}
+
+/* writes ev followed by the op name and, if any, ext */
+static void torch_write(struct wpytorch_event *ev, const char *name, size_t name_len,
+			const struct wpytorch_entry_ext *ext)
+{
+	u32 len = name_len < WPYTORCH_NAME_MAX_SZ ? name_len : WPYTORCH_NAME_MAX_SZ - 1;
+	size_t hdr_sz, name_sz, ext_sz = 0;
+	void *rec;
+
+	ev->name_len = len;
+	hdr_sz = wpytorch_event_hdr_sz(ev);
+	name_sz = wpytorch_name_sz(len);
+	if (ext)
+		ext_sz = wpytorch_entry_ext_padded_sz(ext);
+	rec = chunker_reserve(&torch_chunker, hdr_sz + name_sz + ext_sz, ev->ts);
+	if (!rec)
+		return;
+	memcpy(rec, ev, hdr_sz);
+	/* the NUL and padding are within the name's last 8 bytes */
+	*(u64 *)(rec + hdr_sz + name_sz - 8) = 0;
+	name_copy(rec + hdr_sz, name, len);
+	if (len < name_len)
+		memcpy(rec + hdr_sz + len - 3, "...", 3);
+	if (ext)
+		memcpy(rec + hdr_sz + name_sz, ext, ext_sz);
 }
 
 /*
@@ -813,13 +847,12 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 	u64 ts = ktime_now_ns();
 	u32 tid = inj_gettid();
 	const char *name = rf_name(record_fn);
-	int name_off = strpool__intern(torch_respool_strs, name);
+	size_t name_len = strlen(name);
 
 	struct wpytorch_event ev = {
 		.ts = ts,
 		.tid = tid,
 		.what = WPYTORCH_ENTRY,
-		.name_off = name_off < 0 ? 0 : name_off,
 	};
 
 	s64 seq = *(const s64 *)(record_fn + RF_OFF_SEQ_NR);
@@ -831,9 +864,12 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 		ev.rf_tid = fwd_tid ? -(s16)fwd_tid : (s16)*(const u64 *)(record_fn + RF_OFF_THREAD_ID);
 	}
 
-	bool comms = torch_comms && ev.name_off == torch_comms_name_off;
-	const struct wpytorch_event *rec = torch_inputs || comms ? rf_encode_ext(record_fn, &ev, comms) : &ev;
-	chunker_write(&torch_chunker, rec, wpytorch_event_sz(rec), ts);
+	bool comms = torch_comms && name_len == sizeof(torch_comms_op) - 1 && memcmp(name, torch_comms_op, name_len) == 0;
+	const struct wpytorch_entry_ext *ext = torch_inputs || comms ? rf_encode_ext(record_fn, comms) : NULL;
+	/* seq_nr and rf_tid stay 0 if the op has no sequence number */
+	if (ext)
+		ev.what = WPYTORCH_ENTRY_EXT;
+	torch_write(&ev, name, name_len, ext);
 
 	*(void **)ret_slot = NULL;
 	return ret_slot;
@@ -854,16 +890,14 @@ static void rf_end_cb(const void *record_fn, void *ctx)
 	u64 ts = ktime_now_ns();
 	u32 tid = inj_gettid();
 	const char *name = rf_name(record_fn);
-	int name_off = strpool__intern(torch_respool_strs, name);
 
 	struct wpytorch_event ev = {
 		.ts = ts,
 		.tid = tid,
 		.what = WPYTORCH_EXIT,
-		.name_off = name_off < 0 ? 0 : name_off,
 	};
 
-	chunker_write(&torch_chunker, &ev, wpytorch_event_sz(&ev), ts);
+	torch_write(&ev, name, strlen(name), NULL);
 }
 
 /* ==================== RecordFunction trampoline ====================
@@ -1426,15 +1460,13 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 	if (parts & WPYTORCH_PART_COMMS) {
 		/* c10::DebugInfoKind::PARAM_COMMS_INFO, an exported object since PyTorch 2026-05 */
 		const uintptr_t *kind = torch_dlsym("_ZN3c1013DebugInfoKind16PARAM_COMMS_INFOE");
-		int off = strpool__intern(torch_respool_strs, "record_param_comms");
 
 		debug_info_get = torch_dlsym("_ZN3c1020ThreadLocalDebugInfo3getENS_13DebugInfoKindE");
 		if (!kind || !debug_info_get) {
 			run_ctx->pytorch_comms_disabled = true;
 			elog("PyTorch too old for comms capture (needs 2026-05 or newer), not capturing comms\n");
-		} else if (off > 0) {
+		} else {
 			torch_comms_kind = *kind;
-			torch_comms_name_off = off;
 			torch_comms = true;
 			vlog("PyTorch comms capture on\n");
 		}
