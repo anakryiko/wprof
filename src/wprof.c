@@ -3365,20 +3365,20 @@ int main(int argc, char **argv)
 		env.sess_end_ts = env.sess_ctl.stopped_ts ?: ktime_now_ns();
 		env.duration_ns = env.sess_end_ts - env.sess_start_ts;
 		/*
-		 * flightrec ran with no in-kernel end (0); push the stop time into
-		 * the gate so it stops generating late events before detach_bpf.
+		 * The in-kernel end is still the planned one (none (0) for flightrec);
+		 * push the stop time into the gate so it stops generating late events
+		 * before detach_bpf.
 		 */
-		if (env.flightrec && bpf_state.skel)
+		if (bpf_state.skel)
 			bpf_state.skel->bss->session_end_ts = env.sess_end_ts;
 	}
 
 	wprintf("Stopping...\n");
-	detach_bpf(&bpf_state, num_cpus);
-
 	if (env.injectee_cnt > 0) {
 		injmgr_deactivate();
 		injmgr_retract();
 	}
+	detach_bpf(&bpf_state, num_cpus);
 
 	wprintf("Draining...\n");
 	drain_bpf(&bpf_state, num_cpus);
