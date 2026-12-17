@@ -859,12 +859,27 @@ static void rf_end_cb(const void *record_fn, void *ctx)
  * Critical ordering: refcount++ BEFORE loading the callback pointer.
  * This pairs with the retract side which stores NULL BEFORE checking
  * refcount, giving a total order that prevents use-after-unmap.
+ *
+ * The refcount is sharded by thread: a thread uses the shard indexed by the
+ * top RF_TRAMP_SHARD_BITS bits of its thread pointer times 2^64/phi, each
+ * shard in its own 128 bytes (adjacent cache lines get prefetched together).
  */
+#define RF_TRAMP_SHARD_BITS 7
+
+struct rf_tramp_shard {
+	long refcount;
+} __attribute__((aligned(128)));
+
 struct rf_tramp_data {
 	void *start_cb;		/* offset 0 */
 	void *end_cb;		/* offset 8 */
-	long refcount;		/* offset 16 */
+	struct rf_tramp_shard shards[1 << RF_TRAMP_SHARD_BITS];	/* offset 128 */
 };
+
+/* hardcoded in the trampolines below */
+_Static_assert(offsetof(struct rf_tramp_data, shards) == 128, "shards offset");
+_Static_assert(sizeof(struct rf_tramp_shard) == 128, "shard size");
+_Static_assert(RF_TRAMP_SHARD_BITS == 7, "shard index bits");
 
 #if defined(__aarch64__)
 __asm__(
@@ -882,23 +897,31 @@ __asm__(
 	/* data = *data_ptr */
 	"adr    x9, rf_tramp_data_ptr\n"
 	"ldr    x9, [x9]\n"
-	/* atomic_fetch_add(&data->refcount, 1, acq_rel) */
-	"add    x11, x9, #16\n"
+	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
+	"mrs    x10, tpidr_el0\n"
+	"movz   x11, #0x7c15\n"
+	"movk   x11, #0x7f4a, lsl #16\n"
+	"movk   x11, #0x79b9, lsl #32\n"
+	"movk   x11, #0x9e37, lsl #48\n"
+	"mul    x10, x10, x11\n"
+	"lsr    x10, x10, #57\n"
+	"add    x11, x9, x10, lsl #7\n"
+	"add    x11, x11, #128\n"
+	/* atomic_fetch_add(&shard->refcount, 1, acq_rel) */
 	"mov    x10, #1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	/* cb = data->start_cb; if (!cb) goto bail */
 	"ldr    x10, [x9]\n"
 	"cbz    x10, 0f\n"
-	/* save frame + data ptr; shuffle x8/x0 ABI; call rf_start_cb(ret_slot, record_fn) */
+	/* save frame + shard ptr; shuffle x8/x0 ABI; call rf_start_cb(ret_slot, record_fn) */
 	"stp    x29, x30, [sp, #-32]!\n"
 	"mov    x29, sp\n"
-	"str    x9, [sp, #16]\n"
+	"str    x11, [sp, #16]\n"
 	"mov    x1, x0\n"
 	"mov    x0, x8\n"
 	"blr    x10\n"
-	/* atomic_fetch_add(&data->refcount, -1, acq_rel); return */
-	"ldr    x9, [sp, #16]\n"
-	"add    x11, x9, #16\n"
+	/* atomic_fetch_add(&shard->refcount, -1, acq_rel); return */
+	"ldr    x11, [sp, #16]\n"
 	"mov    x10, #-1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	"ldp    x29, x30, [sp], #32\n"
@@ -920,21 +943,29 @@ __asm__(
 	/* data = *data_ptr */
 	"adr    x9, rf_tramp_data_ptr\n"
 	"ldr    x9, [x9]\n"
-	/* atomic_fetch_add(&data->refcount, 1, acq_rel) */
-	"add    x11, x9, #16\n"
+	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
+	"mrs    x10, tpidr_el0\n"
+	"movz   x11, #0x7c15\n"
+	"movk   x11, #0x7f4a, lsl #16\n"
+	"movk   x11, #0x79b9, lsl #32\n"
+	"movk   x11, #0x9e37, lsl #48\n"
+	"mul    x10, x10, x11\n"
+	"lsr    x10, x10, #57\n"
+	"add    x11, x9, x10, lsl #7\n"
+	"add    x11, x11, #128\n"
+	/* atomic_fetch_add(&shard->refcount, 1, acq_rel) */
 	"mov    x10, #1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	/* cb = data->end_cb; if (!cb) goto bail */
 	"ldr    x10, [x9, #8]\n"
 	"cbz    x10, 0f\n"
-	/* save frame + data ptr; call rf_end_cb(record_fn, observer_ctx) */
+	/* save frame + shard ptr; call rf_end_cb(record_fn, observer_ctx) */
 	"stp    x29, x30, [sp, #-32]!\n"
 	"mov    x29, sp\n"
-	"str    x9, [sp, #16]\n"
+	"str    x11, [sp, #16]\n"
 	"blr    x10\n"
-	/* atomic_fetch_add(&data->refcount, -1, acq_rel); return */
-	"ldr    x9, [sp, #16]\n"
-	"add    x11, x9, #16\n"
+	/* atomic_fetch_add(&shard->refcount, -1, acq_rel); return */
+	"ldr    x11, [sp, #16]\n"
 	"mov    x10, #-1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	"ldp    x29, x30, [sp], #32\n"
@@ -969,22 +1000,29 @@ __asm__(
 	/* data = *data_ptr */
 	"lea    rf_tramp_data_ptr(%rip), %rcx\n"
 	"mov    (%rcx), %rcx\n"
-	/* atomic refcount++ (lock = full barrier on x86) */
-	"lock addq $1, 16(%rcx)\n"
+	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
+	"mov    %fs:0, %rax\n"
+	"movabs $0x9e3779b97f4a7c15, %rdx\n"
+	"imul   %rdx, %rax\n"
+	"shr    $57, %rax\n"
+	"shl    $7, %rax\n"
+	"lea    128(%rcx,%rax), %rdx\n"
+	/* atomic shard->refcount++ (lock = full barrier on x86) */
+	"lock addq $1, (%rdx)\n"
 	/* cb = data->start_cb; if (!cb) goto bail */
 	"mov    (%rcx), %rax\n"
 	"test   %rax, %rax\n"
 	"jz     0f\n"
-	/* save data ptr; call rf_start_cb(ret_slot, record_fn) */
-	"push   %rcx\n"
+	/* save shard ptr; call rf_start_cb(ret_slot, record_fn) */
+	"push   %rdx\n"
 	"call   *%rax\n"
-	/* atomic refcount--; return (rax = return value from callback) */
-	"pop    %rcx\n"
-	"lock subq $1, 16(%rcx)\n"
+	/* atomic shard->refcount--; return (rax = return value from callback) */
+	"pop    %rdx\n"
+	"lock subq $1, (%rdx)\n"
 	"ret\n"
 "0:\n"
 	/* bail: refcount--; *ret_slot = NULL; return ret_slot */
-	"lock subq $1, 16(%rcx)\n"
+	"lock subq $1, (%rdx)\n"
 	"movq   $0, (%rdi)\n"
 	"mov    %rdi, %rax\n"
 	"ret\n"
@@ -998,22 +1036,29 @@ __asm__(
 	/* data = *data_ptr */
 	"lea    rf_tramp_data_ptr(%rip), %rcx\n"
 	"mov    (%rcx), %rcx\n"
-	/* atomic refcount++ */
-	"lock addq $1, 16(%rcx)\n"
+	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
+	"mov    %fs:0, %rax\n"
+	"movabs $0x9e3779b97f4a7c15, %rdx\n"
+	"imul   %rdx, %rax\n"
+	"shr    $57, %rax\n"
+	"shl    $7, %rax\n"
+	"lea    128(%rcx,%rax), %rdx\n"
+	/* atomic shard->refcount++ */
+	"lock addq $1, (%rdx)\n"
 	/* cb = data->end_cb; if (!cb) goto bail */
 	"mov    8(%rcx), %rax\n"
 	"test   %rax, %rax\n"
 	"jz     0f\n"
-	/* save data ptr; call rf_end_cb(record_fn, observer_ctx) */
-	"push   %rcx\n"
+	/* save shard ptr; call rf_end_cb(record_fn, observer_ctx) */
+	"push   %rdx\n"
 	"call   *%rax\n"
-	/* atomic refcount--; return */
-	"pop    %rcx\n"
-	"lock subq $1, 16(%rcx)\n"
+	/* atomic shard->refcount--; return */
+	"pop    %rdx\n"
+	"lock subq $1, (%rdx)\n"
 	"ret\n"
 "0:\n"
 	/* bail: refcount--; return */
-	"lock subq $1, 16(%rcx)\n"
+	"lock subq $1, (%rdx)\n"
 	"ret\n"
 	".size rf_tramp_rf_end, .-rf_tramp_rf_end\n"
 
@@ -1039,8 +1084,9 @@ static int rf_tramp_install(void)
 {
 	long page_sz = sysconf(_SC_PAGESIZE);
 	size_t code_sz = rf_tramp_end - rf_tramp_start;
+	size_t mem_sz = page_sz + (sizeof(struct rf_tramp_data) + page_sz - 1) / page_sz * page_sz;
 
-	void *mem = mmap(NULL, 2 * page_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void *mem = mmap(NULL, mem_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (mem == MAP_FAILED)
 		return -errno;
 
@@ -1055,7 +1101,7 @@ static int rf_tramp_install(void)
 
 	if (mprotect(mem, page_sz, PROT_READ | PROT_EXEC) < 0) {
 		int err = -errno;
-		munmap(mem, 2 * page_sz);
+		munmap(mem, mem_sz);
 		return err;
 	}
 
@@ -1112,8 +1158,10 @@ static void rf_unregister(void)
 	rf_remove_callback(rf_callback_handle);
 
 	vlog("Draining in-flight RecordFunction trampoline calls...\n");
-	while (__atomic_load_n(&tramp_data->refcount, __ATOMIC_ACQUIRE) != 0)
-		usleep(1);
+	for (int i = 0; i < ARRAY_SIZE(tramp_data->shards); i++) {
+		while (__atomic_load_n(&tramp_data->shards[i].refcount, __ATOMIC_ACQUIRE) != 0)
+			usleep(1);
+	}
 
 	vlog("RecordFunction callback unregistered (handle=%llu)\n", (unsigned long long)rf_callback_handle);
 	rf_active = false;
