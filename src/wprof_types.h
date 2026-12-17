@@ -17,6 +17,34 @@ typedef signed short s16;
 typedef unsigned char u8;
 typedef signed char s8;
 
+static inline u64 get_unaligned_u64(const void *p)
+{
+	const struct { u64 v; } __attribute__((packed, may_alias)) *ptr = p;
+
+	return ptr->v;
+}
+
+static inline void put_unaligned_u64(void *p, u64 v)
+{
+	struct { u64 v; } __attribute__((packed, may_alias)) *ptr = p;
+
+	ptr->v = v;
+}
+
+static inline u32 get_unaligned_u32(const void *p)
+{
+	const struct { u32 v; } __attribute__((packed, may_alias)) *ptr = p;
+
+	return ptr->v;
+}
+
+static inline void put_unaligned_u32(void *p, u32 v)
+{
+	struct { u32 v; } __attribute__((packed, may_alias)) *ptr = p;
+
+	ptr->v = v;
+}
+
 /* wraparound-safe comparison of two monotonic (ktime) timestamps */
 static inline int ts_cmp(u64 a, u64 b)
 {
