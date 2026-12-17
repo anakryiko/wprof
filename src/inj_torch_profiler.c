@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/membarrier.h>
 
 #include "inj.h"
 #include "pytorch_data.h"
@@ -863,11 +865,19 @@ static void rf_end_cb(const void *record_fn, void *ctx)
  * The refcount is sharded by thread: a thread uses the shard indexed by the
  * top RF_TRAMP_SHARD_BITS bits of its thread pointer times 2^64/phi, each
  * shard in its own 128 bytes (adjacent cache lines get prefetched together).
+ * The first thread to use a shard claims it by storing its thread pointer in
+ * owner and from then on counts in refcount with plain loads and stores, with
+ * no barrier between refcount++ and the callback pointer load: retract issues
+ * membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED) after storing NULL, which
+ * orders both for every thread. Other threads using a claimed shard count in
+ * shared with atomic ops.
  */
 #define RF_TRAMP_SHARD_BITS 7
 
 struct rf_tramp_shard {
-	long refcount;
+	long owner;		/* offset 0 */
+	long refcount;		/* offset 8 */
+	long shared;		/* offset 16 */
 } __attribute__((aligned(128)));
 
 struct rf_tramp_data {
@@ -879,6 +889,8 @@ struct rf_tramp_data {
 /* hardcoded in the trampolines below */
 _Static_assert(offsetof(struct rf_tramp_data, shards) == 128, "shards offset");
 _Static_assert(sizeof(struct rf_tramp_shard) == 128, "shard size");
+_Static_assert(offsetof(struct rf_tramp_shard, refcount) == 8, "refcount offset");
+_Static_assert(offsetof(struct rf_tramp_shard, shared) == 16, "shared offset");
 _Static_assert(RF_TRAMP_SHARD_BITS == 7, "shard index bits");
 
 #if defined(__aarch64__)
@@ -898,18 +910,24 @@ __asm__(
 	"adr    x9, rf_tramp_data_ptr\n"
 	"ldr    x9, [x9]\n"
 	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
-	"mrs    x10, tpidr_el0\n"
+	"mrs    x12, tpidr_el0\n"
 	"movz   x11, #0x7c15\n"
 	"movk   x11, #0x7f4a, lsl #16\n"
 	"movk   x11, #0x79b9, lsl #32\n"
 	"movk   x11, #0x9e37, lsl #48\n"
-	"mul    x10, x10, x11\n"
+	"mul    x10, x12, x11\n"
 	"lsr    x10, x10, #57\n"
 	"add    x11, x9, x10, lsl #7\n"
 	"add    x11, x11, #128\n"
-	/* atomic_fetch_add(&shard->refcount, 1, acq_rel) */
-	"mov    x10, #1\n"
-	"ldaddal x10, xzr, [x11]\n"
+	/* if (shard->owner != tp) goto not_owner */
+	"ldr    x10, [x11]\n"
+	"cmp    x10, x12\n"
+	"b.ne   1f\n"
+"2:\n"
+	/* shard->refcount++ (plain, owner is the only writer) */
+	"ldr    x10, [x11, #8]\n"
+	"add    x10, x10, #1\n"
+	"str    x10, [x11, #8]\n"
 	/* cb = data->start_cb; if (!cb) goto bail */
 	"ldr    x10, [x9]\n"
 	"cbz    x10, 0f\n"
@@ -920,14 +938,48 @@ __asm__(
 	"mov    x1, x0\n"
 	"mov    x0, x8\n"
 	"blr    x10\n"
-	/* atomic_fetch_add(&shard->refcount, -1, acq_rel); return */
+	/* store_release(&shard->refcount, shard->refcount - 1); return */
+	"ldr    x11, [sp, #16]\n"
+	"ldr    x10, [x11, #8]!\n"
+	"sub    x10, x10, #1\n"
+	"stlr   x10, [x11]\n"
+	"ldp    x29, x30, [sp], #32\n"
+	"ret\n"
+"0:\n"
+	/* bail: refcount--; *ret_slot = NULL; return ret_slot */
+	"ldr    x10, [x11, #8]\n"
+	"sub    x10, x10, #1\n"
+	"str    x10, [x11, #8]\n"
+	"str    xzr, [x8]\n"
+	"mov    x0, x8\n"
+	"ret\n"
+"1:\n"
+	/* not_owner: claim the shard if it has no owner yet */
+	"cbnz   x10, 3f\n"
+	"casal  x10, x12, [x11]\n"
+	"cbz    x10, 2b\n"
+"3:\n"
+	/* atomic_fetch_add(&shard->shared, 1, acq_rel) */
+	"add    x11, x11, #16\n"
+	"mov    x10, #1\n"
+	"ldaddal x10, xzr, [x11]\n"
+	/* cb = data->start_cb; if (!cb) goto bail_shared */
+	"ldr    x10, [x9]\n"
+	"cbz    x10, 4f\n"
+	"stp    x29, x30, [sp, #-32]!\n"
+	"mov    x29, sp\n"
+	"str    x11, [sp, #16]\n"
+	"mov    x1, x0\n"
+	"mov    x0, x8\n"
+	"blr    x10\n"
+	/* atomic_fetch_add(&shard->shared, -1, acq_rel); return */
 	"ldr    x11, [sp, #16]\n"
 	"mov    x10, #-1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	"ldp    x29, x30, [sp], #32\n"
 	"ret\n"
-"0:\n"
-	/* bail: refcount--; *ret_slot = NULL; return ret_slot */
+"4:\n"
+	/* bail_shared: shared--; *ret_slot = NULL; return ret_slot */
 	"mov    x10, #-1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	"str    xzr, [x8]\n"
@@ -944,18 +996,24 @@ __asm__(
 	"adr    x9, rf_tramp_data_ptr\n"
 	"ldr    x9, [x9]\n"
 	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
-	"mrs    x10, tpidr_el0\n"
+	"mrs    x12, tpidr_el0\n"
 	"movz   x11, #0x7c15\n"
 	"movk   x11, #0x7f4a, lsl #16\n"
 	"movk   x11, #0x79b9, lsl #32\n"
 	"movk   x11, #0x9e37, lsl #48\n"
-	"mul    x10, x10, x11\n"
+	"mul    x10, x12, x11\n"
 	"lsr    x10, x10, #57\n"
 	"add    x11, x9, x10, lsl #7\n"
 	"add    x11, x11, #128\n"
-	/* atomic_fetch_add(&shard->refcount, 1, acq_rel) */
-	"mov    x10, #1\n"
-	"ldaddal x10, xzr, [x11]\n"
+	/* if (shard->owner != tp) goto not_owner */
+	"ldr    x10, [x11]\n"
+	"cmp    x10, x12\n"
+	"b.ne   1f\n"
+"2:\n"
+	/* shard->refcount++ (plain, owner is the only writer) */
+	"ldr    x10, [x11, #8]\n"
+	"add    x10, x10, #1\n"
+	"str    x10, [x11, #8]\n"
 	/* cb = data->end_cb; if (!cb) goto bail */
 	"ldr    x10, [x9, #8]\n"
 	"cbz    x10, 0f\n"
@@ -964,14 +1022,44 @@ __asm__(
 	"mov    x29, sp\n"
 	"str    x11, [sp, #16]\n"
 	"blr    x10\n"
-	/* atomic_fetch_add(&shard->refcount, -1, acq_rel); return */
+	/* store_release(&shard->refcount, shard->refcount - 1); return */
+	"ldr    x11, [sp, #16]\n"
+	"ldr    x10, [x11, #8]!\n"
+	"sub    x10, x10, #1\n"
+	"stlr   x10, [x11]\n"
+	"ldp    x29, x30, [sp], #32\n"
+	"ret\n"
+"0:\n"
+	/* bail: refcount--; return */
+	"ldr    x10, [x11, #8]\n"
+	"sub    x10, x10, #1\n"
+	"str    x10, [x11, #8]\n"
+	"ret\n"
+"1:\n"
+	/* not_owner: claim the shard if it has no owner yet */
+	"cbnz   x10, 3f\n"
+	"casal  x10, x12, [x11]\n"
+	"cbz    x10, 2b\n"
+"3:\n"
+	/* atomic_fetch_add(&shard->shared, 1, acq_rel) */
+	"add    x11, x11, #16\n"
+	"mov    x10, #1\n"
+	"ldaddal x10, xzr, [x11]\n"
+	/* cb = data->end_cb; if (!cb) goto bail_shared */
+	"ldr    x10, [x9, #8]\n"
+	"cbz    x10, 4f\n"
+	"stp    x29, x30, [sp, #-32]!\n"
+	"mov    x29, sp\n"
+	"str    x11, [sp, #16]\n"
+	"blr    x10\n"
+	/* atomic_fetch_add(&shard->shared, -1, acq_rel); return */
 	"ldr    x11, [sp, #16]\n"
 	"mov    x10, #-1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	"ldp    x29, x30, [sp], #32\n"
 	"ret\n"
-"0:\n"
-	/* bail: refcount--; return */
+"4:\n"
+	/* bail_shared: shared--; return */
 	"mov    x10, #-1\n"
 	"ldaddal x10, xzr, [x11]\n"
 	"ret\n"
@@ -1001,14 +1089,18 @@ __asm__(
 	"lea    rf_tramp_data_ptr(%rip), %rcx\n"
 	"mov    (%rcx), %rcx\n"
 	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
-	"mov    %fs:0, %rax\n"
-	"movabs $0x9e3779b97f4a7c15, %rdx\n"
-	"imul   %rdx, %rax\n"
+	"mov    %fs:0, %r8\n"
+	"movabs $0x9e3779b97f4a7c15, %rax\n"
+	"imul   %r8, %rax\n"
 	"shr    $57, %rax\n"
 	"shl    $7, %rax\n"
 	"lea    128(%rcx,%rax), %rdx\n"
-	/* atomic shard->refcount++ (lock = full barrier on x86) */
-	"lock addq $1, (%rdx)\n"
+	/* if (shard->owner != tp) goto not_owner */
+	"cmp    %r8, (%rdx)\n"
+	"jne    1f\n"
+"2:\n"
+	/* shard->refcount++ (plain, owner is the only writer) */
+	"addq   $1, 8(%rdx)\n"
 	/* cb = data->start_cb; if (!cb) goto bail */
 	"mov    (%rcx), %rax\n"
 	"test   %rax, %rax\n"
@@ -1016,13 +1108,39 @@ __asm__(
 	/* save shard ptr; call rf_start_cb(ret_slot, record_fn) */
 	"push   %rdx\n"
 	"call   *%rax\n"
-	/* atomic shard->refcount--; return (rax = return value from callback) */
+	/* shard->refcount--; return (rax = return value from callback) */
 	"pop    %rdx\n"
-	"lock subq $1, (%rdx)\n"
+	"subq   $1, 8(%rdx)\n"
 	"ret\n"
 "0:\n"
 	/* bail: refcount--; *ret_slot = NULL; return ret_slot */
-	"lock subq $1, (%rdx)\n"
+	"subq   $1, 8(%rdx)\n"
+	"movq   $0, (%rdi)\n"
+	"mov    %rdi, %rax\n"
+	"ret\n"
+"1:\n"
+	/* not_owner: claim the shard if it has no owner yet */
+	"mov    (%rdx), %rax\n"
+	"test   %rax, %rax\n"
+	"jnz    3f\n"
+	"lock cmpxchg %r8, (%rdx)\n"
+	"je     2b\n"
+"3:\n"
+	/* atomic shard->shared++ */
+	"lock addq $1, 16(%rdx)\n"
+	/* cb = data->start_cb; if (!cb) goto bail_shared */
+	"mov    (%rcx), %rax\n"
+	"test   %rax, %rax\n"
+	"jz     4f\n"
+	"push   %rdx\n"
+	"call   *%rax\n"
+	/* atomic shard->shared--; return */
+	"pop    %rdx\n"
+	"lock subq $1, 16(%rdx)\n"
+	"ret\n"
+"4:\n"
+	/* bail_shared: shared--; *ret_slot = NULL; return ret_slot */
+	"lock subq $1, 16(%rdx)\n"
 	"movq   $0, (%rdi)\n"
 	"mov    %rdi, %rax\n"
 	"ret\n"
@@ -1037,14 +1155,18 @@ __asm__(
 	"lea    rf_tramp_data_ptr(%rip), %rcx\n"
 	"mov    (%rcx), %rcx\n"
 	/* shard = &data->shards[(tp * 0x9e3779b97f4a7c15) >> 57] */
-	"mov    %fs:0, %rax\n"
-	"movabs $0x9e3779b97f4a7c15, %rdx\n"
-	"imul   %rdx, %rax\n"
+	"mov    %fs:0, %r8\n"
+	"movabs $0x9e3779b97f4a7c15, %rax\n"
+	"imul   %r8, %rax\n"
 	"shr    $57, %rax\n"
 	"shl    $7, %rax\n"
 	"lea    128(%rcx,%rax), %rdx\n"
-	/* atomic shard->refcount++ */
-	"lock addq $1, (%rdx)\n"
+	/* if (shard->owner != tp) goto not_owner */
+	"cmp    %r8, (%rdx)\n"
+	"jne    1f\n"
+"2:\n"
+	/* shard->refcount++ (plain, owner is the only writer) */
+	"addq   $1, 8(%rdx)\n"
 	/* cb = data->end_cb; if (!cb) goto bail */
 	"mov    8(%rcx), %rax\n"
 	"test   %rax, %rax\n"
@@ -1052,13 +1174,37 @@ __asm__(
 	/* save shard ptr; call rf_end_cb(record_fn, observer_ctx) */
 	"push   %rdx\n"
 	"call   *%rax\n"
-	/* atomic shard->refcount--; return */
+	/* shard->refcount--; return */
 	"pop    %rdx\n"
-	"lock subq $1, (%rdx)\n"
+	"subq   $1, 8(%rdx)\n"
 	"ret\n"
 "0:\n"
 	/* bail: refcount--; return */
-	"lock subq $1, (%rdx)\n"
+	"subq   $1, 8(%rdx)\n"
+	"ret\n"
+"1:\n"
+	/* not_owner: claim the shard if it has no owner yet */
+	"mov    (%rdx), %rax\n"
+	"test   %rax, %rax\n"
+	"jnz    3f\n"
+	"lock cmpxchg %r8, (%rdx)\n"
+	"je     2b\n"
+"3:\n"
+	/* atomic shard->shared++ */
+	"lock addq $1, 16(%rdx)\n"
+	/* cb = data->end_cb; if (!cb) goto bail_shared */
+	"mov    8(%rcx), %rax\n"
+	"test   %rax, %rax\n"
+	"jz     4f\n"
+	"push   %rdx\n"
+	"call   *%rax\n"
+	/* atomic shard->shared--; return */
+	"pop    %rdx\n"
+	"lock subq $1, 16(%rdx)\n"
+	"ret\n"
+"4:\n"
+	/* bail_shared: shared--; return */
+	"lock subq $1, 16(%rdx)\n"
 	"ret\n"
 	".size rf_tramp_rf_end, .-rf_tramp_rf_end\n"
 
@@ -1085,6 +1231,9 @@ static int rf_tramp_install(void)
 	long page_sz = sysconf(_SC_PAGESIZE);
 	size_t code_sz = rf_tramp_end - rf_tramp_start;
 	size_t mem_sz = page_sz + (sizeof(struct rf_tramp_data) + page_sz - 1) / page_sz * page_sz;
+
+	if (syscall(__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) < 0)
+		return -errno;
 
 	void *mem = mmap(NULL, mem_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (mem == MAP_FAILED)
@@ -1157,11 +1306,19 @@ static void rf_unregister(void)
 
 	rf_remove_callback(rf_callback_handle);
 
+	syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+
 	vlog("Draining in-flight RecordFunction trampoline calls...\n");
+	int owned = 0;
 	for (int i = 0; i < ARRAY_SIZE(tramp_data->shards); i++) {
-		while (__atomic_load_n(&tramp_data->shards[i].refcount, __ATOMIC_ACQUIRE) != 0)
+		struct rf_tramp_shard *shard = &tramp_data->shards[i];
+		while (__atomic_load_n(&shard->refcount, __ATOMIC_ACQUIRE) != 0 ||
+		       __atomic_load_n(&shard->shared, __ATOMIC_ACQUIRE) != 0)
 			usleep(1);
+		if (__atomic_load_n(&shard->owner, __ATOMIC_RELAXED))
+			owned++;
 	}
+	vlog("RecordFunction trampoline shards owned: %d\n", owned);
 
 	vlog("RecordFunction callback unregistered (handle=%llu)\n", (unsigned long long)rf_callback_handle);
 	rf_active = false;
