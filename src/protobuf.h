@@ -382,6 +382,7 @@ enum pb_ann_kind {
 	PB_ANN_PTR,
 	PB_ANN_STR,
 	PB_ANN_STR_IID,
+	PB_ANN_DICT,		/* val_uint: number of following anns that are its entries */
 };
 
 struct pb_ann_val {
@@ -416,6 +417,8 @@ void anns_add_uint(struct pb_anns *anns, pb_iid key_iid, const char *key, uint64
 void anns_add_bool(struct pb_anns *anns, pb_iid key_iid, const char *key, bool value);
 void anns_add_int(struct pb_anns *anns, pb_iid key_iid, const char *key, int64_t value);
 void anns_add_double(struct pb_anns *anns, pb_iid key_iid, const char *key, double value);
+int anns_add_dict(struct pb_anns *anns, pb_iid key_iid, const char *key);
+void anns_end_dict(struct pb_anns *anns, int dict);
 
 struct pb_str_iids {
 	int cnt, cap;

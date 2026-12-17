@@ -691,6 +691,21 @@ static void __emit_kv_float(struct pb_str key, const char *fmt, double value)
 
 #define emit_kv_float(key, fmt, value) __emit_kv_float(__pb_annk((key)), (fmt), (value))
 
+/* annotations emitted until emit_kv_dict_end() are nested in the dict */
+__unused
+static int __emit_kv_dict_begin(struct pb_str key)
+{
+	return anns_add_dict(&em.anns, key.iid, key.s);
+}
+
+#define emit_kv_dict_begin(key) __emit_kv_dict_begin(__pb_annk((key)))
+
+__unused
+static void emit_kv_dict_end(int dict)
+{
+	anns_end_dict(&em.anns, dict);
+}
+
 /*
  * Flow ids are global within a trace, so each flow kind is scoped by a tag in
  * the top FLOW_KIND_BITS bits, the rest being a hash of one or two kind-specific
@@ -791,6 +806,10 @@ static void wpb_convert_ann_val(const struct pb_ann_val *src, struct wpb_annot *
 	case PB_ANN_STR_IID:
 		dst->kind = WPB_ANN_STR_IID;
 		dst->val.s = (struct wpb_str){ .iid = src->val_str_iid };
+		return;
+	case PB_ANN_DICT:
+		dst->kind = WPB_ANN_DICT;
+		dst->val.u = src->val_uint;
 		return;
 	default:
 		BUG("unsupported annotation value kind %d\n", src->kind);

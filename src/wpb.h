@@ -53,6 +53,7 @@ enum wpb_ann_kind {
 	WPB_ANN_PTR,
 	WPB_ANN_STR,
 	WPB_ANN_STR_IID,
+	WPB_ANN_DICT,		/* val.u: number of following annots that are its entries */
 };
 
 struct wpb_annot {
