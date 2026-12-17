@@ -270,8 +270,8 @@ static void collect_extras(struct persist_state *ps, struct wprof_extra_param **
 		add_extra(extras, cnt, WEXTRA_REQ_PMU, env.req_pmu_layer);
 	if (env.capture_cuda_bpf != DEFAULT_CAPTURE_CUDA_BPF)
 		add_extra(extras, cnt, WEXTRA_CUDA_BPF, env.capture_cuda_bpf == TRUE);
-	if (env.capture_pytorch_inputs)
-		add_extra(extras, cnt, WEXTRA_PYTORCH_PARTS, env.capture_pytorch_inputs);
+	if (pytorch_parts())
+		add_extra(extras, cnt, WEXTRA_PYTORCH_PARTS, pytorch_parts());
 
 	/* Persist built-in and user-provided metadata */
 	char hostname[256], uuid[UUID_STR_LEN];
@@ -358,6 +358,8 @@ static int stat_elem_cnt(enum wprof_stat_id id, int rb_cnt, int cpu_cnt,
 	case WSTAT_PYTORCH_STR_DROP_CNT:
 	case WSTAT_PYTORCH_INPUTS_DROP_CNT:
 	case WSTAT_PYTORCH_INPUTS_DISABLED:
+	case WSTAT_PYTORCH_COMMS_DROP_CNT:
+	case WSTAT_PYTORCH_COMMS_DISABLED:
 		return 1 + py_cnt;
 	/* per-PMU (real counters only); index 0 is global/unused */
 	case WSTAT_PMU_ACTIVE_FRAC:
@@ -592,6 +594,8 @@ skip_bpf_stats:
 	u64 *pytorch_str_drop_cnt = wstats(s, WSTAT_PYTORCH_STR_DROP_CNT, NULL);
 	u64 *pytorch_inputs_drop_cnt = wstats(s, WSTAT_PYTORCH_INPUTS_DROP_CNT, NULL);
 	u64 *pytorch_inputs_disabled = wstats(s, WSTAT_PYTORCH_INPUTS_DISABLED, NULL);
+	u64 *pytorch_comms_drop_cnt = wstats(s, WSTAT_PYTORCH_COMMS_DROP_CNT, NULL);
+	u64 *pytorch_comms_disabled = wstats(s, WSTAT_PYTORCH_COMMS_DISABLED, NULL);
 
 	int pi = 0;
 	for (int i = 0; i < env.injectee_cnt; i++) {
@@ -618,6 +622,8 @@ skip_bpf_stats:
 		pytorch_str_drop_cnt[1 + pi] = inj->ctx->pytorch_str_drop_cnt;
 		pytorch_inputs_drop_cnt[1 + pi] = inj->ctx->pytorch_inputs_drop_cnt;
 		pytorch_inputs_disabled[1 + pi] = inj->ctx->pytorch_inputs_disabled;
+		pytorch_comms_drop_cnt[1 + pi] = inj->ctx->pytorch_comms_drop_cnt;
+		pytorch_comms_disabled[1 + pi] = inj->ctx->pytorch_comms_disabled;
 
 		/* global */
 		pytrace_event_cnt[0] += inj->ctx->pytrace_event_cnt;
@@ -629,6 +635,8 @@ skip_bpf_stats:
 		pytorch_str_drop_cnt[0] += inj->ctx->pytorch_str_drop_cnt;
 		pytorch_inputs_drop_cnt[0] += inj->ctx->pytorch_inputs_drop_cnt;
 		pytorch_inputs_disabled[0] += inj->ctx->pytorch_inputs_disabled;
+		pytorch_comms_drop_cnt[0] += inj->ctx->pytorch_comms_drop_cnt;
+		pytorch_comms_disabled[0] += inj->ctx->pytorch_comms_disabled;
 
 		pi++;
 	}

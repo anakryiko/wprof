@@ -125,6 +125,8 @@ struct inj_run_ctx {
 	long pytorch_str_drop_cnt;	/* strings not fitting into the string pool */
 	long pytorch_inputs_drop_cnt;	/* ops with inputs dropped: too big, layout mismatch */
 	bool pytorch_inputs_disabled;	/* op inputs capture turned off on a layout mismatch */
+	long pytorch_comms_drop_cnt;	/* ops with comms dropped on a layout mismatch */
+	bool pytorch_comms_disabled;	/* comms capture turned off on a layout mismatch */
 
 	/* libwprofinj.so and RecordFunction trampoline copy addresses, for stack symbolization */
 	u64 lib_start;			/* ELF virtual address 0 */

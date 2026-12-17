@@ -225,6 +225,7 @@ struct env {
 	enum tristate capture_task_life;	/* task lifetime events (fork/exec/exit/rename) */
 	enum tristate capture_wq;	/* kernel workqueue execution */
 	enum wpytorch_part capture_pytorch_inputs;
+	enum tristate capture_pytorch_comms;
 
 	/* trace visualization features */
 	enum tristate emit_sched_view;
@@ -400,6 +401,12 @@ static inline const char *pytorch_inputs_str(enum wpytorch_part parts)
 			s = sfmt("%s,%s", s, wpytorch_input_part_names[i]);
 	}
 	return s[0] ? s + 1 : "none";
+}
+
+/* ENTRY_EXT parts to capture */
+static inline enum wpytorch_part pytorch_parts(void)
+{
+	return env.capture_pytorch_inputs | (env.capture_pytorch_comms == TRUE ? WPYTORCH_PART_COMMS : 0);
 }
 
 static inline const char *req_pmu_layer_str(enum req_pmu_layer layer)

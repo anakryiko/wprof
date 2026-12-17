@@ -80,6 +80,7 @@ struct env env = {
 	.capture_task_life = UNSET,
 	.capture_wq = UNSET,
 	.capture_pytorch_inputs = WPYTORCH_PART_UNSET,
+	.capture_pytorch_comms = UNSET,
 	.emit_sched_view = UNSET,
 	.emit_numa = UNSET,
 	.emit_tidpid = UNSET,
@@ -207,7 +208,7 @@ static const struct argp_option opts[] = {
 	  "Data capture feature selector. Supported: ipi, req[=PATH|PID|comm:GLOB], scx, cuda[=nv-smi|all|PID], "
 	  "cuda-bpf[=nv-smi|all|PID], "
 	  "py-stacks[=nv-smi|PID], py-trace[=nv-smi|PID], py-torch[=nv-smi|PID], "
-	  "py-torch-inputs[=shapes|types|vals|all], "
+	  "py-torch-inputs[=shapes|types|vals|all], py-torch-comms, "
 	  "softirq, hardirq, irq, wq, sched (on by default), wakeup (on by default), task-life (on by default). "
 	  "Request sub-features under -f req: req-ctxs, req-tasks, req-rpc (all on by default), "
 	  "req-pmu=ctxs|tasks|none (none by default). "
@@ -850,6 +851,8 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 			if (env.capture_pytorch_inputs == WPYTORCH_PART_UNSET)
 				env.capture_pytorch_inputs = 0;
 			env.capture_pytorch_inputs |= parts;
+		} else if (strcasecmp(arg, "py-torch-comms") == 0) {
+			env.capture_pytorch_comms = val;
 		} else if (strcasecmp(arg, "softirq") == 0) {
 			env.capture_softirq = val;
 		} else if (strcasecmp(arg, "hardirq") == 0) {

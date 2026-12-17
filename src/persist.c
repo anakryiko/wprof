@@ -960,13 +960,24 @@ int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event 
 	if (persist_rf_seq(ps, e, dst, off, host_pid, ti))
 		dst->sz = WEVENT_RF_SEQ_SZ;
 
-	/* op inputs are kept as recorded (header, payloads, zero padding to 8) and decoded only at emit time */
+	/*
+	 * The extension is kept as recorded (header, fixed-size data, payloads, zero
+	 * padding to 8) and decoded only at emit time, except comms strings are moved
+	 * over to the data file's string table.
+	 */
 	if (wpytorch_has_ext(e)) {
 		size_t in_sz = wpytorch_event_sz(e) - WPYTORCH_EVENT_SEQ_SZ;
 
 		memcpy(&dst->rf.ext, wpytorch_entry_ext(e), in_sz);
 		dst->flags |= WEF_PYTORCH_EXT;
 		dst->sz = WEVENT_RF_SEQ_SZ + in_sz;
+
+		struct wpytorch_comms *c = (void *)wpytorch_ext_comms(&dst->rf.ext);
+		if (c) {
+			c->coll_name_off = c->coll_name_off ? persist_stroff(ps, strs + c->coll_name_off) : 0;
+			c->pg_name_off = c->pg_name_off ? persist_stroff(ps, strs + c->pg_name_off) : 0;
+			c->pg_desc_off = c->pg_desc_off ? persist_stroff(ps, strs + c->pg_desc_off) : 0;
+		}
 	}
 
 	return dst->sz;

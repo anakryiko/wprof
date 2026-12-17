@@ -4319,6 +4319,138 @@ static void simplify_demangled_name(char *name)
 	name[j] = '\0';
 }
 
+/* rendered comms lists and dtype; annotations point into these until the event is written out */
+static __thread struct sbuf pytorch_comms_bufs[NR_PYTORCH_COMMS_LISTS];
+static __thread struct sbuf pytorch_comms_dtype_buf;
+
+static const struct wpytorch_comms *pytorch_comms(const struct wevent *e, const struct wpytorch_entry_ext **ext)
+{
+	const struct wpytorch_entry_ext *x = wevent_pytorch_ext(e);
+
+	if (!x || env.capture_pytorch_comms != TRUE)
+		return NULL;
+	*ext = x;
+	return wpytorch_ext_comms(x);
+}
+
+static const char *pytorch_comms_dtype(const struct wpytorch_comms *c)
+{
+	sbuf_reset(&pytorch_comms_dtype_buf);
+	pytorch_put_dtype(&pytorch_comms_dtype_buf, c->dtype);
+	return sbuf_str(&pytorch_comms_dtype_buf);
+}
+
+static void emit_pytorch_comms(struct wprof_data_hdr *hdr, const struct wevent *e)
+{
+	const struct wpytorch_entry_ext *ext;
+	const struct wpytorch_comms *c = pytorch_comms(e, &ext);
+	struct sbuf *bufs = pytorch_comms_bufs;
+	const char *coll, *pg_name, *pg_desc, *s;
+	s64 peer;
+	u64 n;
+	int dict;
+
+	if (!c)
+		return;
+
+	coll = wevent_str(hdr, c->coll_name_off);
+	pg_name = wevent_str(hdr, c->pg_name_off);
+	pg_desc = wevent_str(hdr, c->pg_desc_off);
+	dict = emit_kv_dict_begin(IID_ANNK_COMMS);
+	emit_kv_str(IID_ANNK_COMMS_COLLECTIVE, iid_str(emit_intern_str(&em.annv_iids, coll), coll));
+	emit_kv_str(IID_ANNK_COMMS_PG_NAME, iid_str(emit_intern_str(&em.annv_iids, pg_name), pg_name));
+	emit_kv_str(IID_ANNK_COMMS_PG_DESC, iid_str(emit_intern_str(&em.annv_iids, pg_desc), pg_desc));
+	emit_kv_int(IID_ANNK_COMMS_RANK, c->rank);
+	emit_kv_int(IID_ANNK_COMMS_GROUP_SIZE, c->group_size);
+	emit_kv_int(IID_ANNK_COMMS_GLOBAL_RANK_START, c->global_rank_start);
+	emit_kv_int(IID_ANNK_COMMS_GLOBAL_RANK_STRIDE, c->global_rank_stride);
+	if (c->global_rank_stride > 0) {
+		s = pytorch_comms_render(ext, PTCL_GROUP_RANKS, &bufs[PTCL_GROUP_RANKS], &n);
+		emit_kv_str(IID_ANNK_COMMS_GROUP_RANKS, iid_str(emit_intern_str(&em.annv_iids, s), s));
+	}
+	peer = pytorch_comms_peer(coll, c);
+	if (peer >= 0)
+		emit_kv_int(IID_ANNK_COMMS_PEER_GLOBAL_RANK, peer);
+	s = pytorch_comms_dtype(c);
+	emit_kv_str(IID_ANNK_COMMS_DTYPE, iid_str(emit_intern_str(&em.annv_iids, s), s));
+	emit_kv_int(IID_ANNK_COMMS_IN_NELEMS, c->in_nelems);
+	emit_kv_int(IID_ANNK_COMMS_OUT_NELEMS, c->out_nelems);
+	s = pytorch_comms_render(ext, PTCL_IN_SPLITS, &bufs[PTCL_IN_SPLITS], &n);
+	if (n > 0)
+		emit_kv_str(IID_ANNK_COMMS_IN_SPLIT_SIZES, s);
+	if (n > WPYTORCH_COMMS_LIST_MAX)
+		emit_kv_int(IID_ANNK_COMMS_IN_SPLIT_CNT, n);
+	s = pytorch_comms_render(ext, PTCL_OUT_SPLITS, &bufs[PTCL_OUT_SPLITS], &n);
+	if (n > 0)
+		emit_kv_str(IID_ANNK_COMMS_OUT_SPLIT_SIZES, s);
+	if (n > WPYTORCH_COMMS_LIST_MAX)
+		emit_kv_int(IID_ANNK_COMMS_OUT_SPLIT_CNT, n);
+	if (c->seq >= 0) {
+		emit_kv_int(IID_ANNK_COMMS_SEQ, c->seq);
+		/* a string: Perfetto shows uint64 args as int64 */
+		emit_kv_fmt(__pb_annk(IID_ANNK_COMMS_ID), "%llu", pytorch_comms_id(pg_name, c));
+	}
+	emit_kv_bool(IID_ANNK_COMMS_P2P, c->flags & WPYTORCH_COMMS_P2P);
+	emit_kv_bool(IID_ANNK_COMMS_ASYNC, c->flags & WPYTORCH_COMMS_ASYNC);
+	emit_kv_dict_end(dict);
+}
+
+static void emit_pytorch_comms_json(struct json_state *j, struct wprof_data_hdr *hdr, const struct wevent *e)
+{
+	const struct wpytorch_entry_ext *ext;
+	const struct wpytorch_comms *c = pytorch_comms(e, &ext);
+	struct sbuf *bufs = pytorch_comms_bufs;
+	const char *coll, *pg_name;
+	s64 peer;
+	u64 n;
+
+	if (!c)
+		return;
+
+	coll = wevent_str(hdr, c->coll_name_off);
+	pg_name = wevent_str(hdr, c->pg_name_off);
+	json_subobj_start(j, "comms");
+	json_kv_str(j, "collective", coll);
+	json_kv_str(j, "pg_name", pg_name);
+	json_kv_str(j, "pg_desc", wevent_str(hdr, c->pg_desc_off));
+	json_kv_int(j, "rank", c->rank);
+	json_kv_int(j, "group_size", c->group_size);
+	json_kv_int(j, "global_rank_start", c->global_rank_start);
+	json_kv_int(j, "global_rank_stride", c->global_rank_stride);
+	if (c->global_rank_stride > 0) {
+		pytorch_comms_render(ext, PTCL_GROUP_RANKS, &bufs[PTCL_GROUP_RANKS], &n);
+		json_key(j, "group_ranks");
+		json_write(j, bufs[PTCL_GROUP_RANKS].buf, bufs[PTCL_GROUP_RANKS].len);
+	}
+	peer = pytorch_comms_peer(coll, c);
+	if (peer >= 0)
+		json_kv_int(j, "peer_global_rank", peer);
+	json_kv_str(j, "dtype", pytorch_comms_dtype(c));
+	json_kv_int(j, "in_nelems", c->in_nelems);
+	json_kv_int(j, "out_nelems", c->out_nelems);
+	pytorch_comms_render(ext, PTCL_IN_SPLITS, &bufs[PTCL_IN_SPLITS], &n);
+	if (n > 0) {
+		json_key(j, "in_split_sizes");
+		json_write(j, bufs[PTCL_IN_SPLITS].buf, bufs[PTCL_IN_SPLITS].len);
+	}
+	if (n > WPYTORCH_COMMS_LIST_MAX)
+		json_kv_int(j, "in_split_cnt", n);
+	pytorch_comms_render(ext, PTCL_OUT_SPLITS, &bufs[PTCL_OUT_SPLITS], &n);
+	if (n > 0) {
+		json_key(j, "out_split_sizes");
+		json_write(j, bufs[PTCL_OUT_SPLITS].buf, bufs[PTCL_OUT_SPLITS].len);
+	}
+	if (n > WPYTORCH_COMMS_LIST_MAX)
+		json_kv_int(j, "out_split_cnt", n);
+	if (c->seq >= 0) {
+		json_kv_int(j, "seq", c->seq);
+		json_kv_uint(j, "comms_id", pytorch_comms_id(pg_name, c));
+	}
+	json_kv_bool(j, "p2p", c->flags & WPYTORCH_COMMS_P2P);
+	json_kv_bool(j, "async", c->flags & WPYTORCH_COMMS_ASYNC);
+	json_obj_end(j);
+}
+
 static void emit_gpu_delay(u64 ts, int pid, u32 corr_id)
 {
 	struct cuda_corr_info *ci = cuda_corr_pop(pid, corr_id);
@@ -5080,6 +5212,7 @@ static void uscope_emit_begin(struct worker_state *w, struct uscope_entry *u)
 	emit_slice_begin(track_uuid, u->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
 		emit_pytorch_link(e);
 		emit_pytorch_inputs(e);
+		emit_pytorch_comms(hdr, e);
 	}
 }
 
@@ -5286,6 +5419,7 @@ static void emit_pytorch_event_split(struct worker_state *w, const struct wevent
 		emit_slice_begin(track_uuid, e->ts, iid_str(name_iid, name), IID_CAT_PYTORCH) {
 			emit_pytorch_link(e);
 			emit_pytorch_inputs(e);
+			emit_pytorch_comms(hdr, e);
 		}
 		st->pytorch_depth++;
 	} else {
@@ -5321,6 +5455,7 @@ static void emit_pytorch_event_json(struct worker_state *w, const struct wevent 
 			json_kv_bool(j, "linked", true);
 	}
 	emit_pytorch_inputs_json(j, e);
+	emit_pytorch_comms_json(j, hdr, e);
 	json_obj_end(j);
 }
 

@@ -126,21 +126,22 @@ const struct emit_feature emit_features[] = {
 
 const int emit_feature_cnt = ARRAY_SIZE(emit_features);
 
-/* -f py-torch-inputs flags selecting op input parts */
-static const char *pytorch_inputs_param_str(enum wpytorch_part parts)
+/* -f py-torch-inputs and -f py-torch-comms flags selecting ENTRY_EXT parts */
+static const char *pytorch_parts_param_str(enum wpytorch_part parts)
 {
-	if ((parts & WPYTORCH_PART_INPUTS) == WPYTORCH_PART_INPUTS)
-		return "-f py-torch-inputs=all";
-	if ((parts & WPYTORCH_PART_INPUTS) == 0)
-		return "-f no-py-torch-inputs";
-
 	const char *s = "";
 
-	for (int i = 0; i < ARRAY_SIZE(wpytorch_input_part_names); i++) {
-		if (parts & (1 << i))
-			s = sfmt("%s -f py-torch-inputs=%s", s, wpytorch_input_part_names[i]);
+	if ((parts & WPYTORCH_PART_INPUTS) == WPYTORCH_PART_INPUTS) {
+		s = " -f py-torch-inputs=all";
+	} else {
+		for (int i = 0; i < ARRAY_SIZE(wpytorch_input_part_names); i++) {
+			if (parts & (1 << i))
+				s = sfmt("%s -f py-torch-inputs=%s", s, wpytorch_input_part_names[i]);
+		}
 	}
-	return s + 1;
+	if (parts & WPYTORCH_PART_COMMS)
+		s = sfmt("%s -f py-torch-comms", s);
+	return s[0] ? s + 1 : "-f no-py-torch-inputs";
 }
 
 /*
@@ -199,7 +200,7 @@ const char *extra_param_str(struct wprof_data_hdr *hdr, const struct wprof_extra
 	case WEXTRA_REQ_TASKS:			return e->value ? "-f req-tasks" : "-f no-req-tasks";
 	case WEXTRA_REQ_RPC:			return e->value ? "-f req-rpc" : "-f no-req-rpc";
 	case WEXTRA_CUDA_BPF:			return e->value ? "-f cuda-bpf" : "-f no-cuda-bpf";
-	case WEXTRA_PYTORCH_PARTS:		return pytorch_inputs_param_str(e->value);
+	case WEXTRA_PYTORCH_PARTS:		return pytorch_parts_param_str(e->value);
 	default:
 		BUG("unknown extra param kind %d\n", e->kind);
 	}
@@ -629,6 +630,11 @@ skip_rusage:
 			eprintf("!!! PyTorch %s: op inputs capture disabled, unexpected IValue/TensorImpl layout.\n", name);
 		if (inputs_drop_cnt > 0)
 			eprintf("!!! PyTorch %s: inputs of %llu ops dropped.\n", name, inputs_drop_cnt);
+		u64 comms_drop_cnt = wstat(s, WSTAT_PYTORCH_COMMS_DROP_CNT, 1 + i);
+		if (wstat(s, WSTAT_PYTORCH_COMMS_DISABLED, 1 + i))
+			eprintf("!!! PyTorch %s: comms capture disabled, unsupported PyTorch version.\n", name);
+		if (comms_drop_cnt > 0)
+			eprintf("!!! PyTorch %s: comms of %llu ops dropped.\n", name, comms_drop_cnt);
 		if (env.verbose || env.emit_stats) {
 			if (env.capture_pytorch == TRUE)
 				eprintf("PyTorch %s: %llu events, %.3lfMBs.\n", name,
@@ -2726,7 +2732,7 @@ int main(int argc, char **argv)
 		enum tristate rec_req_rpc = DEFAULT_CAPTURE_REQ_RPC;
 		enum req_pmu_layer rec_req_pmu = DEFAULT_REQ_PMU_LAYER;
 		enum tristate rec_cuda_bpf = DEFAULT_CAPTURE_CUDA_BPF;
-		enum wpytorch_part rec_pytorch_inputs = 0;
+		enum wpytorch_part rec_pytorch_parts = 0;
 		for (u64 i = 0; i < dump_hdr->extra_cnt; i++) {
 			struct wprof_extra_param *ep = wevent_extra_param(dump_hdr, i);
 			const char *val = ep->stroff ? wevent_str(dump_hdr, ep->stroff) : "";
@@ -2831,7 +2837,7 @@ int main(int argc, char **argv)
 				rec_cuda_bpf = ep->value;
 				break;
 			case WEXTRA_PYTORCH_PARTS:
-				rec_pytorch_inputs = ep->value;
+				rec_pytorch_parts = ep->value;
 				break;
 			case WEXTRA_METADATA:
 			case WEXTRA_STATS:
@@ -2882,9 +2888,15 @@ int main(int argc, char **argv)
 			err = -EINVAL;
 			goto cleanup;
 		}
-		if (env.capture_pytorch_inputs != WPYTORCH_PART_UNSET && (env.capture_pytorch_inputs & ~rec_pytorch_inputs)) {
+		if (env.capture_pytorch_inputs != WPYTORCH_PART_UNSET && (env.capture_pytorch_inputs & ~rec_pytorch_parts)) {
 			eprintf("replay: PyTorch op inputs '%s' requested, but '%s' recorded in data dump!\n",
-				pytorch_inputs_str(env.capture_pytorch_inputs), pytorch_inputs_str(rec_pytorch_inputs));
+				pytorch_inputs_str(env.capture_pytorch_inputs),
+				pytorch_inputs_str(rec_pytorch_parts & WPYTORCH_PART_INPUTS));
+			err = -EINVAL;
+			goto cleanup;
+		}
+		if (env.capture_pytorch_comms == TRUE && !(rec_pytorch_parts & WPYTORCH_PART_COMMS)) {
+			eprintf("replay: PyTorch comms requested, but not recorded in data dump!\n");
 			err = -EINVAL;
 			goto cleanup;
 		}
@@ -2899,7 +2911,9 @@ int main(int argc, char **argv)
 		if (env.capture_cuda_bpf == UNSET)
 			env.capture_cuda_bpf = rec_cuda_bpf;
 		if (env.capture_pytorch_inputs == WPYTORCH_PART_UNSET)
-			env.capture_pytorch_inputs = rec_pytorch_inputs;
+			env.capture_pytorch_inputs = rec_pytorch_parts & WPYTORCH_PART_INPUTS;
+		if (env.capture_pytorch_comms == UNSET)
+			env.capture_pytorch_comms = (rec_pytorch_parts & WPYTORCH_PART_COMMS) ? TRUE : FALSE;
 
 		err = req_pmu_check_sched();
 		if (err)
@@ -3088,6 +3102,13 @@ int main(int argc, char **argv)
 		env.capture_pytorch_inputs = 0;
 	if (env.capture_pytorch_inputs && env.capture_pytorch != TRUE) {
 		eprintf("-f py-torch-inputs requires PyTorch tracing; add -f py-torch!\n");
+		err = -EINVAL;
+		goto cleanup;
+	}
+	if (env.capture_pytorch_comms == UNSET)
+		env.capture_pytorch_comms = FALSE;
+	if (env.capture_pytorch_comms == TRUE && env.capture_pytorch != TRUE) {
+		eprintf("-f py-torch-comms requires PyTorch tracing; add -f py-torch!\n");
 		err = -EINVAL;
 		goto cleanup;
 	}
