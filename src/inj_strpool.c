@@ -38,13 +38,6 @@ struct strpool {
 	char *chunks[];			/* NULL until allocated */
 };
 
-static inline u64 get_unaligned_u64(const void *p)
-{
-	const struct { u64 v; } __attribute__((packed, may_alias)) *ptr = p;
-
-	return ptr->v;
-}
-
 static inline u64 rol64(u64 w, unsigned int s)
 {
 	return (w << s) | (w >> (64 - s));
