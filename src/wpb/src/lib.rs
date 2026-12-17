@@ -21,6 +21,7 @@ const WPB_ANN_DOUBLE: u8 = 3;
 const WPB_ANN_PTR: u8 = 4;
 const WPB_ANN_STR: u8 = 5;
 const WPB_ANN_STR_IID: u8 = 6;
+const WPB_ANN_DICT: u8 = 7;
 const WPB_SEQ_ID_THREADS: u32 = 0x7;
 const WPB_TRACK_EVENT_INSTANT: i32 = 3;
 const WPB_TRACK_DESCRIPTOR_GENERIC: u8 = 0;
@@ -672,9 +673,7 @@ fn fill_track_event(te: &mut TrackEvent, ev: &WpbTrackEvent, annots: &[WpbAnnot]
     }
 
     te.debug_annotations.reserve(annots.len());
-    for ann in annots {
-        te.debug_annotations.push(convert_annotation(ann));
-    }
+    convert_annotations(&mut te.debug_annotations, annots);
 }
 
 fn reset_track_event_interned_data(data: &mut InternedData) {
@@ -769,14 +768,40 @@ fn fill_debug_annotation_names(dst: &mut Vec<DebugAnnotationName>, src: &[WpbInt
     }
 }
 
-fn convert_annotation(ann: &WpbAnnot) -> DebugAnnotation {
-    let name_field = if ann.name.iid != 0 {
+fn convert_annotations(dst: &mut Vec<DebugAnnotation>, annots: &[WpbAnnot]) {
+    let mut i = 0;
+    while i < annots.len() {
+        let ann = &annots[i];
+        let mut da = DebugAnnotation {
+            name_field: convert_annotation_name(ann),
+            ..DebugAnnotation::default()
+        };
+
+        i += 1;
+        if ann.kind == WPB_ANN_DICT {
+            let n = unsafe { ann.val.u } as usize;
+            let Some(entries) = annots.get(i..i + n) else {
+                wpb_bug("dict annotation entries overrun the event's annotations");
+            };
+            convert_annotations(&mut da.dict_entries, entries);
+            i += n;
+        } else {
+            da.value = convert_annotation_value(ann);
+        }
+        dst.push(da);
+    }
+}
+
+fn convert_annotation_name(ann: &WpbAnnot) -> Option<debug_annotation::NameField> {
+    if ann.name.iid != 0 {
         Some(debug_annotation::NameField::NameIid(ann.name.iid))
     } else {
         read_string(&ann.name).map(debug_annotation::NameField::Name)
-    };
+    }
+}
 
-    let value = unsafe {
+fn convert_annotation_value(ann: &WpbAnnot) -> Option<debug_annotation::Value> {
+    unsafe {
         match ann.kind {
             WPB_ANN_BOOL => Some(debug_annotation::Value::BoolValue(ann.val.b != 0)),
             WPB_ANN_UINT => Some(debug_annotation::Value::UintValue(ann.val.u)),
@@ -787,12 +812,6 @@ fn convert_annotation(ann: &WpbAnnot) -> DebugAnnotation {
             WPB_ANN_STR_IID => Some(debug_annotation::Value::StringValueIid(ann.val.s.iid)),
             _ => wpb_bug("unsupported annotation kind"),
         }
-    };
-
-    DebugAnnotation {
-        name_field,
-        value,
-        ..DebugAnnotation::default()
     }
 }
 

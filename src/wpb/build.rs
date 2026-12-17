@@ -65,6 +65,7 @@ const KEEP_FIELDS: &[(&str, &[&str])] = &[
             "pointer_value",
             "string_value",
             "string_value_iid",
+            "dict_entries",
         ],
     ),
     (

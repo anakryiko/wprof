@@ -620,6 +620,20 @@ void anns_add_double(struct pb_anns *anns, pb_iid key_iid, const char *key, doub
 	val->val_double = value;
 }
 
+int anns_add_dict(struct pb_anns *anns, pb_iid key_iid, const char *key)
+{
+	struct pb_ann_val *val = anns_add_val(anns, key_iid, key);
+
+	val->kind = PB_ANN_DICT;
+	val->val_uint = 0;
+	return anns->cnt - 1;
+}
+
+void anns_end_dict(struct pb_anns *anns, int dict)
+{
+	anns->anns[dict].val.val_uint = anns->cnt - dict - 1;
+}
+
 void reset_str_iids(struct pb_str_iids *iids)
 {
 	iids->cnt = 0;
