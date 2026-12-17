@@ -286,19 +286,36 @@ struct enc {
 
 static void enc_byte(struct enc *w, u8 b)
 {
-	if (w->len < w->cap)
-		w->buf[w->len] = b;
-	w->len++;
+	u32 len = w->len;
+	if (len < w->cap)
+		w->buf[len] = b;
+	w->len = len + 1;
 }
 
 /* unsigned LEB128: 7 bits per byte, low first, top bit set on all but the last byte */
+static u32 put_uvarint(u8 *buf, u32 len, u32 cap, u64 v)
+{
+	for (; v >= 0x80; v >>= 7, len++) {
+		if (len < cap)
+			buf[len] = v | 0x80;
+	}
+	if (len < cap)
+		buf[len] = v;
+	return len + 1;
+}
+
 static void enc_uvarint(struct enc *w, u64 v)
 {
-	while (v >= 0x80) {
-		enc_byte(w, v | 0x80);
-		v >>= 7;
-	}
-	enc_byte(w, v);
+	w->len = put_uvarint(w->buf, w->len, w->cap, v);
+}
+
+static void enc_uvarints(struct enc *w, const s64 *vals, int cnt)
+{
+	u8 *buf = w->buf;
+	u32 len = w->len, cap = w->cap;
+	for (int i = 0; i < cnt; i++)
+		len = put_uvarint(buf, len, cap, vals[i]);
+	w->len = len;
 }
 
 /* zigzag: 0, -1, 1, -2, ... -> 0, 1, 2, 3, ..., then uvarint */
@@ -332,10 +349,8 @@ static void enc_shape(struct enc *w, const struct tensor_info *ti, enum wpytorch
 {
 	if (!(parts & WPYTORCH_PART_SHAPES))
 		return;
-	for (int i = 0; i < ti->dim; i++)
-		enc_uvarint(&w[WPYTORCH_PAYLOAD_DIMS], ti->sizes[i]);
-	for (int i = 0; i < ti->dim; i++)
-		enc_uvarint(&w[WPYTORCH_PAYLOAD_STRIDES], ti->strides[i]);
+	enc_uvarints(&w[WPYTORCH_PAYLOAD_DIMS], ti->sizes, ti->dim);
+	enc_uvarints(&w[WPYTORCH_PAYLOAD_STRIDES], ti->strides, ti->dim);
 }
 
 /* list kind by its first n elements: all tensors (or None), all ints, all doubles, or all bools; -1 on a mismatch */
