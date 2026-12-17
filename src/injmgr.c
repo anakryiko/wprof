@@ -564,7 +564,7 @@ static int injmgr_send_pytorch_setup(struct injectee *inj, int workdir_fd)
 	int fds[2] = { events_fd, respool_fd };
 	struct inj_msg msg = { .kind = INJ_MSG_PYTORCH_SETUP };
 	memcpy(msg.pytorch_setup.pytorch_sym_addrs, inj->pytorch_sym_addrs, sizeof(inj->pytorch_sym_addrs));
-	msg.pytorch_setup.parts = env.capture_pytorch_inputs;
+	msg.pytorch_setup.parts = pytorch_parts();
 	err = uds_send_data(inj->uds_fd, &msg, sizeof(msg), fds, 2);
 	if (err < 0) {
 		eprintf("Failed to send PYTORCH_SETUP to %s: %d\n", injectee_str(inj), err);

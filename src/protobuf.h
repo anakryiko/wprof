@@ -335,6 +335,27 @@ enum pb_annk_iid {
 		IID_ANNK_INPUT_TYPES,				/* types */
 		IID_ANNK_INPUT_VALS,				/* vals */
 		IID_ANNK_SAMPLE_PERIOD,				/* sample_period */
+		IID_ANNK_COMMS,					/* comms */
+		IID_ANNK_COMMS_COLLECTIVE,			/* collective */
+		IID_ANNK_COMMS_PG_NAME,				/* pg_name */
+		IID_ANNK_COMMS_PG_DESC,				/* pg_desc */
+		IID_ANNK_COMMS_RANK,				/* rank */
+		IID_ANNK_COMMS_GROUP_SIZE,			/* group_size */
+		IID_ANNK_COMMS_GLOBAL_RANK_START,		/* global_rank_start */
+		IID_ANNK_COMMS_GLOBAL_RANK_STRIDE,		/* global_rank_stride */
+		IID_ANNK_COMMS_GROUP_RANKS,			/* group_ranks */
+		IID_ANNK_COMMS_PEER_GLOBAL_RANK,		/* peer_global_rank */
+		IID_ANNK_COMMS_DTYPE,				/* dtype */
+		IID_ANNK_COMMS_IN_NELEMS,			/* in_nelems */
+		IID_ANNK_COMMS_OUT_NELEMS,			/* out_nelems */
+		IID_ANNK_COMMS_IN_SPLIT_SIZES,			/* in_split_sizes */
+		IID_ANNK_COMMS_IN_SPLIT_CNT,			/* in_split_cnt */
+		IID_ANNK_COMMS_OUT_SPLIT_SIZES,			/* out_split_sizes */
+		IID_ANNK_COMMS_OUT_SPLIT_CNT,			/* out_split_cnt */
+		IID_ANNK_COMMS_SEQ,				/* seq */
+		IID_ANNK_COMMS_ID,				/* comms_id */
+		IID_ANNK_COMMS_P2P,				/* p2p */
+		IID_ANNK_COMMS_ASYNC,				/* async */
 	ANNK_END_IID,
 };
 

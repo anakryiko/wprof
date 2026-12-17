@@ -1002,6 +1002,7 @@ covering autograd threads and other C++ threads.
 | `fwd_task`      | task   | Optional, backward ops only. Thread that ran the forward op             |
 | `linked`        | bool   | Optional. `true` on both ends of a forward/backward op link             |
 | `inputs`        | object | Optional. Op inputs, with `-f py-torch-inputs`, see below               |
+| `comms`         | object | Optional. Collective metadata of `record_param_comms`, see below        |
 
 A backward op (`fwd_task` set) corresponds to a forward op on `fwd_task`'s
 thread with the same `seq`. Several forward ops can share a `seq` (e.g.
@@ -1038,6 +1039,51 @@ ops without scalar inputs.
     "types": ["bfloat16", "bfloat16", "bfloat16", "Scalar", "Scalar"],
     "vals": [null, null, null, 1, 1]
   }
+}
+```
+
+With `-f py-torch-comms`, PyTorch collectives (their `record_param_comms` ops)
+get a `comms` object describing the collective: its name, process group and
+ranks, message sizes, and sequence number.
+
+| Field                | Type   | Description                                                            |
+|----------------------|--------|------------------------------------------------------------------------|
+| `collective`         | string | Collective name (e.g., `"allreduce"`, `"all_to_allv"`, `"send"`)       |
+| `pg_name`            | string | Process group name                                                     |
+| `pg_desc`            | string | Process group description (e.g., `"default_pg"`)                       |
+| `rank`               | int    | Rank in the process group; for `send` and `recv`, the peer's           |
+| `group_size`         | int    | Number of ranks in the process group                                   |
+| `global_rank_start`  | int    | Global rank of the group's first rank                                  |
+| `global_rank_stride` | int    | Global rank distance between consecutive group ranks                   |
+| `group_ranks`        | array  | Optional. Global ranks of the group (first 1024)                       |
+| `peer_global_rank`   | int    | Optional, `send` and `recv`. Global rank of the peer                   |
+| `dtype`              | string | Element type, named like in `inputs.types`                             |
+| `in_nelems`          | int    | Input elements                                                         |
+| `out_nelems`         | int    | Output elements                                                        |
+| `in_split_sizes`     | array  | Optional. Input elements per peer of all-to-all ops (first 1024)       |
+| `in_split_cnt`       | int    | Optional. Number of input split sizes, if more than 1024               |
+| `out_split_sizes`    | array  | Optional. Output elements per peer of all-to-all ops (first 1024)      |
+| `out_split_cnt`      | int    | Optional. Number of output split sizes, if more than 1024              |
+| `seq`                | int    | Optional. Sequence number of the collective in its process group       |
+| `comms_id`           | int    | Optional. Identifies the collective call, the same on all of its ranks |
+| `p2p`                | bool   | Point-to-point op (`send`, `recv`)                                     |
+| `async`              | bool   | Asynchronous op                                                        |
+
+`comms_id` is Kineto's `Comms Id`, so a collective call can be matched up
+across ranks and with Kineto traces. In Perfetto traces, the fields are args
+of the op's slice, nested under `comms`.
+
+```json
+{
+  "ts": 0.700100000,
+  "t": "pytorch_entry",
+  "task": {"tid": 1234, "pid": 1000, "comm": "python"},
+  "name": "record_param_comms",
+  "comms": {"collective": "all_to_allv", "pg_name": "0", "pg_desc": "default_pg", "rank": 3, "group_size": 4,
+            "global_rank_start": 0, "global_rank_stride": 1, "group_ranks": [0, 1, 2, 3],
+            "dtype": "bfloat16", "in_nelems": 4096, "out_nelems": 4352,
+            "in_split_sizes": [1024, 1024, 1024, 1024], "out_split_sizes": [1024, 1280, 1024, 1024],
+            "seq": 2245195, "comms_id": 2297668047029409834, "p2p": false, "async": true}
 }
 ```
 

@@ -171,10 +171,20 @@ static void pt_put_scalar(struct sbuf *sb, struct pt_dec *d, int kind)
 		sbuf_append(sb, "false", 5);
 }
 
+void pytorch_put_dtype(struct sbuf *sb, u8 dtype)
+{
+	const char *name = dtype < ARRAY_SIZE(pytorch_dtype_names) ? pytorch_dtype_names[dtype] : NULL;
+
+	if (name)
+		sbuf_append(sb, name, strlen(name));
+	else
+		sbuf_appendf(sb, "ScalarType%u", dtype);
+}
+
 /* renders key's JSON text for all inputs into sb, decoding the tags payload along with key's payload */
 const char *pytorch_inputs_render(const struct wpytorch_entry_ext *in, enum pytorch_input_key key, struct sbuf *sb)
 {
-	const u8 *p = (const void *)(in + 1);
+	const u8 *p = wpytorch_ext_payloads(in);
 	struct pt_dec tags = { p, p + in->lens[WPYTORCH_PAYLOAD_TAGS] };
 	int payload = WPYTORCH_PAYLOAD_DIMS + key;
 	struct pt_dec d;
@@ -222,15 +232,9 @@ const char *pytorch_inputs_render(const struct wpytorch_entry_ext *in, enum pyto
 		case PTIK_TYPES:
 			switch (kind) {
 			case WPYTORCH_IN_TENSOR: {
-				u8 dtype = pt_dec_byte(&d);
-
-				if (dtype < ARRAY_SIZE(pytorch_dtype_names) && pytorch_dtype_names[dtype]) {
-					sbuf_putc(sb, '"');
-					sbuf_append(sb, pytorch_dtype_names[dtype], strlen(pytorch_dtype_names[dtype]));
-					sbuf_putc(sb, '"');
-				} else {
-					sbuf_appendf(sb, "\"ScalarType%u\"", dtype);
-				}
+				sbuf_putc(sb, '"');
+				pytorch_put_dtype(sb, pt_dec_byte(&d));
+				sbuf_putc(sb, '"');
 				break;
 			}
 			case WPYTORCH_IN_TENSOR_LIST:
@@ -282,4 +286,98 @@ const char *pytorch_inputs_render(const struct wpytorch_entry_ext *in, enum pyto
 	}
 	sbuf_putc(sb, ']');
 	return sbuf_str(sb);
+}
+
+const char *pytorch_comms_render(const struct wpytorch_entry_ext *ext, enum pytorch_comms_list list, struct sbuf *sb,
+				 u64 *cnt)
+{
+	const struct wpytorch_comms *c = wpytorch_ext_comms(ext);
+	const u8 *p = wpytorch_ext_payloads(ext);
+	struct pt_dec d;
+	u64 n;
+
+	sbuf_reset(sb);
+	sbuf_putc(sb, '[');
+	if (list == PTCL_GROUP_RANKS) {
+		n = c->global_rank_stride > 0 ? c->group_size : 0;
+		for (u64 i = 0; i < n && i < WPYTORCH_COMMS_LIST_MAX; i++) {
+			if (i)
+				sbuf_putc(sb, ',');
+			pt_put_int(sb, c->global_rank_start + (s64)i * c->global_rank_stride);
+		}
+	} else {
+		for (int i = 0; i < WPYTORCH_PAYLOAD_SPLITS; i++)
+			p += ext->lens[i];
+		d = (struct pt_dec){ p, p + ext->lens[WPYTORCH_PAYLOAD_SPLITS] };
+
+		n = pt_dec_uvarint(&d);
+		if (list == PTCL_OUT_SPLITS) {
+			for (u64 i = 0; i < n && i < WPYTORCH_COMMS_LIST_MAX; i++)
+				pt_dec_uvarint(&d);
+			n = pt_dec_uvarint(&d);
+		}
+		for (u64 i = 0; i < n && i < WPYTORCH_COMMS_LIST_MAX; i++) {
+			if (i)
+				sbuf_putc(sb, ',');
+			pt_put_int(sb, pt_dec_uvarint(&d));
+		}
+	}
+	sbuf_putc(sb, ']');
+	*cnt = n;
+	return sbuf_str(sb);
+}
+
+s64 pytorch_comms_peer(const char *coll, const struct wpytorch_comms *c)
+{
+	if (strcmp(coll, "send") != 0 && strcmp(coll, "recv") != 0)
+		return -1;
+	if (c->global_rank_stride <= 0 || c->rank < 0 || c->rank >= c->group_size)
+		return -1;
+	return c->global_rank_start + (s64)c->rank * c->global_rank_stride;
+}
+
+/* libstdc++'s std::_Hash_bytes(), 64-bit version */
+static u64 hash_bytes(const char *buf, size_t len, u64 seed)
+{
+	const u64 mul = 0xc6a4a7935bd1e995ULL;
+	size_t aligned = len & ~(size_t)7;
+	u64 h = seed ^ (len * mul), d;
+
+	for (size_t i = 0; i < aligned; i += 8) {
+		memcpy(&d, buf + i, 8);
+		d *= mul;
+		h ^= (d ^ (d >> 47)) * mul;
+		h *= mul;
+	}
+	if (len & 7) {
+		d = 0;
+		for (int i = (len & 7) - 1; i >= 0; i--)
+			d = (d << 8) + (u8)buf[aligned + i];
+		h ^= d;
+		h *= mul;
+	}
+	h = (h ^ (h >> 47)) * mul;
+	return h ^ (h >> 47);
+}
+
+/*
+ * c10::get_hash(pg_name, seq, is_p2p, global_rank_start, global_rank_stride,
+ * group_size): std::hash of each value (libstdc++'s: _Hash_bytes() with seed
+ * 0xc70f6907 for strings, the value itself for integers and bools, sign
+ * extended), folded first to last as acc = c10::hash_combine(hash, acc).
+ */
+u64 pytorch_comms_id(const char *pg_name, const struct wpytorch_comms *c)
+{
+	u64 vals[] = {
+		c->seq,
+		(c->flags & WPYTORCH_COMMS_P2P) ? 1 : 0,
+		(s64)c->global_rank_start,
+		(s64)c->global_rank_stride,
+		(s64)c->group_size,
+	};
+	u64 h = hash_bytes(pg_name, strlen(pg_name), 0xc70f6907);
+
+	for (int i = 0; i < ARRAY_SIZE(vals); i++)
+		h = vals[i] ^ (h + 0x9e3779b9 + (vals[i] << 6) + (vals[i] >> 2));
+	return h;
 }

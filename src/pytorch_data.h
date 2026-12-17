@@ -12,20 +12,21 @@ enum wpytorch_what {
 	WPYTORCH_ENTRY = 20,
 	WPYTORCH_EXIT  = 21,
 	WPYTORCH_ENTRY_SEQ = 22,	/* ENTRY carrying autograd sequence info (seq_nr, rf_tid) */
-	WPYTORCH_ENTRY_EXT = 23,	/* ENTRY carrying extension parts (op inputs), and sequence info if seq_nr != 0 */
+	WPYTORCH_ENTRY_EXT = 23,	/* ENTRY carrying extension parts, and sequence info if seq_nr != 0 */
 };
 
 /*
  * ENTRY_EXT parts: what the injectee is set up to capture
  * (inj_msg_pytorch_setup.parts), an ENTRY_EXT record holds
  * (wpytorch_entry_ext.parts) and WEXTRA_PYTORCH_PARTS records. The input parts
- * are what -f py-torch-inputs=PART flags select.
+ * are what -f py-torch-inputs=PART flags select, COMMS is -f py-torch-comms.
  */
 enum wpytorch_part {
 	WPYTORCH_PART_SHAPES = 0x1,	/* tensor sizes and strides */
 	WPYTORCH_PART_TYPES = 0x2,	/* tensor dtypes */
 	WPYTORCH_PART_VALS = 0x4,	/* scalar and scalar list values */
 	WPYTORCH_PART_INPUTS = WPYTORCH_PART_SHAPES | WPYTORCH_PART_TYPES | WPYTORCH_PART_VALS,
+	WPYTORCH_PART_COMMS = 0x8,	/* collective metadata of record_param_comms ops */
 	WPYTORCH_PART_UNSET = -1,	/* wprof only: parts not set on the command line or by the data */
 };
 
@@ -64,6 +65,7 @@ enum wpytorch_payload {
 	WPYTORCH_PAYLOAD_STRIDES,
 	WPYTORCH_PAYLOAD_TYPES,
 	WPYTORCH_PAYLOAD_VALS,
+	WPYTORCH_PAYLOAD_SPLITS,	/* COMMS split sizes, see struct wpytorch_comms */
 	NR_WPYTORCH_PAYLOADS,
 };
 
@@ -71,8 +73,8 @@ enum wpytorch_payload {
  * Extension of an ENTRY_EXT record, laid out after struct wpytorch_event as:
  *
  *   struct wpytorch_entry_ext
- *   fixed-size data of each set part that has any, in part bit order (no
- *   part has any yet), each a multiple of 8 bytes
+ *   fixed-size data of each set part that has any, in part bit order, each
+ *   a multiple of 8 bytes (only COMMS has any, struct wpytorch_comms)
  *   variable-size payloads, back to back in enum wpytorch_payload order
  *   zero padding to 8 bytes
  *
@@ -82,8 +84,46 @@ enum wpytorch_payload {
 struct wpytorch_entry_ext {
 	u16 parts;			/* captured parts, enum wpytorch_part bits */
 	u16 lens[NR_WPYTORCH_PAYLOADS];	/* payload sizes, in enum wpytorch_payload order */
-	u16 reserved[2];		/* zero */
+	u16 reserved;			/* zero */
 };
+
+/*
+ * Collective metadata of a record_param_comms op, as PyTorch records it for
+ * its profiler: the COMMS part's fixed-size data. String offsets are into the
+ * string table, 0 for an empty string.
+ *
+ * all_to_all ops also have per-peer split sizes (element counts), in the
+ * SPLITS payload: the uvarint input split count followed by the first up to
+ * WPYTORCH_COMMS_LIST_MAX input split sizes as uvarints, then the same for the
+ * output splits. The payload is empty if there are neither.
+ */
+struct wpytorch_comms {
+	u32 coll_name_off;	/* collective name, e.g. "allreduce", "all_to_allv" */
+	u32 pg_name_off;	/* process group name, e.g. "0" */
+	u32 pg_desc_off;	/* process group description, e.g. "default_pg" */
+	s32 rank;		/* rank in the process group; the peer's for send and recv */
+	s32 group_size;		/* ranks in the process group */
+	s32 global_rank_start;	/* global rank of the group's first rank */
+	s32 global_rank_stride;	/* global rank distance of consecutive group ranks, if > 0 */
+	u8  dtype;		/* c10::ScalarType */
+	u8  flags;		/* enum wpytorch_comms_flag bits */
+	u16 reserved;		/* zero */
+	s64 in_nelems;		/* input elements */
+	s64 out_nelems;		/* output elements */
+	s64 seq;		/* sequence number of the collective (or p2p op) in the group, -1 if none */
+};
+
+_Static_assert(sizeof(struct wpytorch_comms) % 8 == 0, "fixed-size data must be a multiple of 8 bytes");
+
+enum wpytorch_comms_flag {
+	WPYTORCH_COMMS_ASYNC = 0x1,	/* asynchronous op */
+	WPYTORCH_COMMS_P2P = 0x2,	/* point-to-point op, seq counts p2p ops */
+};
+
+/* split sizes recorded per list */
+#define WPYTORCH_COMMS_LIST_MAX 1024
+/* SPLITS payload bytes at most: two counts and lists of uvarints of up to 10 bytes */
+#define WPYTORCH_COMMS_SPLITS_MAX_SZ (2 * (10 + WPYTORCH_COMMS_LIST_MAX * 10))
 
 /* low nibble of a tag byte, see enum wpytorch_payload; *_LIST kinds are their element kind + 3 */
 enum wpytorch_input_kind {
@@ -158,7 +198,8 @@ _Static_assert(sizeof(struct wpytorch_event) == 24, "seq_nr and rf_tid must pack
 #define WPYTORCH_EVENT_SEQ_SZ	sizeof(struct wpytorch_event)
 #define WPYTORCH_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ - sizeof(u64))
 
-#define WPYTORCH_MAX_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ + sizeof(struct wpytorch_entry_ext) + WPYTORCH_INPUTS_MAX_SZ + 8)
+#define WPYTORCH_MAX_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ + sizeof(struct wpytorch_entry_ext) +			\
+				 sizeof(struct wpytorch_comms) + WPYTORCH_INPUTS_MAX_SZ + WPYTORCH_COMMS_SPLITS_MAX_SZ + 8)
 
 static inline bool wpytorch_has_ext(const struct wpytorch_event *e)
 {
@@ -175,10 +216,28 @@ static inline const struct wpytorch_entry_ext *wpytorch_entry_ext(const struct w
 	return (const void *)e + WPYTORCH_EVENT_SEQ_SZ;
 }
 
-/* header plus payloads */
+/* fixed-size data of parts */
+static inline size_t wpytorch_ext_fixed_sz(enum wpytorch_part parts)
+{
+	return (parts & WPYTORCH_PART_COMMS) ? sizeof(struct wpytorch_comms) : 0;
+}
+
+/* COMMS is the only part with fixed-size data, so it comes right after the header */
+static inline const struct wpytorch_comms *wpytorch_ext_comms(const struct wpytorch_entry_ext *ext)
+{
+	return (ext->parts & WPYTORCH_PART_COMMS) ? (const void *)(ext + 1) : NULL;
+}
+
+/* the first payload */
+static inline const u8 *wpytorch_ext_payloads(const struct wpytorch_entry_ext *ext)
+{
+	return (const void *)(ext + 1) + wpytorch_ext_fixed_sz(ext->parts);
+}
+
+/* header, fixed-size data and payloads */
 static inline size_t wpytorch_entry_ext_sz(const struct wpytorch_entry_ext *in)
 {
-	size_t sz = sizeof(*in);
+	size_t sz = sizeof(*in) + wpytorch_ext_fixed_sz(in->parts);
 
 	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++)
 		sz += in->lens[i];

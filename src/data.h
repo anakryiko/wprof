@@ -213,6 +213,8 @@ enum wprof_stat_id {
 	/* PyTorch tracee stats, appended for compat (total + py_cnt entries each) */
 	WSTAT_PYTORCH_INPUTS_DROP_CNT,
 	WSTAT_PYTORCH_INPUTS_DISABLED,
+	WSTAT_PYTORCH_COMMS_DROP_CNT,
+	WSTAT_PYTORCH_COMMS_DISABLED,
 
 	__WSTAT_CNT,
 };

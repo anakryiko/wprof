@@ -102,14 +102,17 @@ static enum wpytorch_part torch_inputs;		/* captured parts */
 static bool torch_inputs_broken;		/* layout check failed, inputs no longer captured */
 static bool torch_layout_seen;			/* a tensor passed the layout check */
 
+#define NR_INPUT_PAYLOADS	(WPYTORCH_PAYLOAD_VALS + 1)
+
 /*
- * Per thread, allocated on its first op with inputs and freed at session end:
- * an op's inputs are encoded in one pass, into a region per payload, then
- * packed into rec after struct wpytorch_entry_ext.
+ * Per thread, allocated on its first op with inputs or comms and freed at
+ * session end: an op's inputs are encoded in one pass, into a region per input
+ * payload, then packed into rec after struct wpytorch_entry_ext, along with its
+ * comms.
  */
 struct torch_ext_buf {
 	struct torch_ext_buf *next;		/* link in the list of all buffers */
-	u8 regions[NR_WPYTORCH_PAYLOADS][WPYTORCH_INPUTS_MAX_SZ];
+	u8 regions[NR_INPUT_PAYLOADS][WPYTORCH_INPUTS_MAX_SZ];
 	union {
 		struct wpytorch_event ev;
 		u8 raw[WPYTORCH_MAX_EVENT_SZ];
@@ -272,15 +275,16 @@ static int tensor_info(const void *impl, struct tensor_info *ti)
 	return TI_OK;
 }
 
-/* appends to a payload's region; past its end only counts, so overflow shows in len */
+/* appends to a payload's buffer; past its end only counts, so overflow shows in len */
 struct enc {
 	u8 *buf;
 	u32 len;
+	u32 cap;
 };
 
 static void enc_byte(struct enc *w, u8 b)
 {
-	if (w->len < WPYTORCH_INPUTS_MAX_SZ)
+	if (w->len < w->cap)
 		w->buf[w->len] = b;
 	w->len++;
 }
@@ -476,56 +480,33 @@ static bool enc_input(struct enc *w, const struct ivalue *v, enum wpytorch_part 
 	return true;
 }
 
-/*
- * Returns ev followed by the op's inputs (struct wpytorch_entry_ext and its
- * payloads) as a per-thread ENTRY_EXT record, or ev itself if the op has
- * no inputs or they are dropped.
- */
-static const struct wpytorch_event *rf_encode_inputs(const void *record_fn, const struct wpytorch_event *ev)
+/* encodes the op's inputs into the input payloads of w; false if it has none or they are dropped */
+static bool rf_encode_inputs(const void *record_fn, struct enc *w)
 {
 	const struct ivalue *inputs = *(const struct ivalue **)(record_fn + RF_OFF_INPUTS);
 	size_t cnt = *(const size_t *)(record_fn + RF_OFF_INPUTS + 8);
-	enum wpytorch_part parts = torch_inputs;
-	struct enc w[NR_WPYTORCH_PAYLOADS];
 	struct torch_ext_buf *buf;
-	struct wpytorch_event *rec;
-	struct wpytorch_entry_ext *hdr;
 	size_t sz = 0;
-	u8 *p;
 
 	if (cnt == 0 || __atomic_load_n(&torch_inputs_broken, __ATOMIC_RELAXED))
-		return ev;
+		return false;
 	/* each input takes at least its tag byte */
 	if (cnt > WPYTORCH_INPUTS_MAX_SZ || bad_ptr(inputs))
 		goto mismatch;
 
 	buf = torch_ext_buf();
-	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++)
-		w[i] = (struct enc){ .buf = buf->regions[i] };
+	for (int i = 0; i < NR_INPUT_PAYLOADS; i++)
+		w[i] = (struct enc){ .buf = buf->regions[i], .cap = WPYTORCH_INPUTS_MAX_SZ };
 	enc_uvarint(&w[WPYTORCH_PAYLOAD_TAGS], cnt);
 	for (size_t i = 0; i < cnt; i++) {
-		if (!enc_input(w, &inputs[i], parts))
+		if (!enc_input(w, &inputs[i], torch_inputs))
 			goto mismatch;
 	}
-	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++)
+	for (int i = 0; i < NR_INPUT_PAYLOADS; i++)
 		sz += w[i].len;
 	if (sz > WPYTORCH_INPUTS_MAX_SZ)
 		goto drop;
-
-	/* seq_nr and rf_tid stay 0 if the op has no sequence number */
-	rec = &buf->rec.ev;
-	*rec = *ev;
-	rec->what = WPYTORCH_ENTRY_EXT;
-	hdr = (void *)rec + WPYTORCH_EVENT_SEQ_SZ;
-	*hdr = (struct wpytorch_entry_ext){ .parts = parts };
-	p = (void *)(hdr + 1);
-	for (int i = 0; i < NR_WPYTORCH_PAYLOADS; i++) {
-		hdr->lens[i] = w[i].len;
-		memcpy(p, w[i].buf, w[i].len);
-		p += w[i].len;
-	}
-	memset(p, 0, (void *)rec + wpytorch_event_sz(rec) - (void *)p);
-	return rec;
+	return true;
 
 mismatch:
 	/* once a tensor passed the layout check, a mismatch only drops the op's inputs */
@@ -534,11 +515,260 @@ mismatch:
 			run_ctx->pytorch_inputs_disabled = true;
 			elog("Unexpected PyTorch IValue/TensorImpl layout, disabling op inputs capture\n");
 		}
-		return ev;
+		return false;
 	}
 drop:
 	__atomic_add_fetch(&run_ctx->pytorch_inputs_drop_cnt, 1, __ATOMIC_RELAXED);
-	return ev;
+	return false;
+}
+
+/* ==================== Collectives metadata ====================
+ *
+ * PyTorch wraps each collective in a record_param_comms op, with the
+ * collective's metadata in a torch::ParamCommsDebugInfo set as the thread's
+ * PARAM_COMMS_INFO debug info. On that op's entry, it is looked up with
+ * c10::ThreadLocalDebugInfo::get() and copied into the ENTRY_EXT record, see
+ * struct wpytorch_comms. Like for op inputs, the layout is hard-coded and
+ * sanity-checked on every op; a mismatch before any op passed the checks turns
+ * comms capture off for the session, a later one drops the op's comms.
+ */
+
+/* libstdc++ std::string: data is NUL-terminated and is either buf, for up to 15 chars, or cap + 1 heap bytes */
+struct cxx_string {
+	const char *data;
+	u64 len;
+	union {
+		char buf[16];
+		u64 cap;
+	};
+};
+
+/* libstdc++ std::vector */
+struct cxx_vector {
+	const void *begin;
+	const void *end;
+	const void *cap_end;
+};
+
+/* torch::ParamCommsDebugInfo, a c10::DebugInfoBase (just a vtable) */
+struct param_comms_debug_info {
+	const void *vtable;
+	/* std::tuple<std::string, std::string> pgName_: name, description, laid out last first */
+	struct cxx_string pg_desc;
+	struct cxx_string pg_name;
+	s32 rank;
+	s32 world_size;
+	struct cxx_string coll_name;
+	s64 in_nelems;
+	s64 out_nelems;
+	u8 dtype;			/* at::ScalarType */
+	struct cxx_vector in_splits;	/* std::vector<int64_t> */
+	struct cxx_vector out_splits;
+	s32 global_rank_start;
+	s32 global_rank_stride;
+	struct cxx_vector group_ranks;	/* start + i * stride, not read */
+	u8 async;			/* bool */
+	s64 seq;			/* -1 if not set */
+	u8 p2p;				/* bool */
+};
+
+_Static_assert(offsetof(struct param_comms_debug_info, p2p) == 0xe8, "ParamCommsDebugInfo layout");
+
+/* static c10::ThreadLocalDebugInfo::get(DebugInfoKind); DebugInfoKind is a class wrapping one pointer */
+static const struct param_comms_debug_info *(*debug_info_get)(uintptr_t kind);
+
+static bool torch_comms;			/* comms captured */
+static uintptr_t torch_comms_kind;		/* c10::DebugInfoKind::PARAM_COMMS_INFO */
+static u32 torch_comms_name_off;		/* "record_param_comms" in the string pool */
+static bool torch_comms_broken;			/* layout check failed, comms no longer captured */
+static bool torch_comms_seen;			/* an op passed the layout check */
+
+/* longer names are taken for a layout mismatch */
+#define COMMS_STR_MAX_LEN	1024
+/* and so are more split sizes */
+#define COMMS_SPLITS_MAX_CNT	(1 << 24)
+/* and bigger process groups */
+#define COMMS_GROUP_MAX_SIZE	(1 << 24)
+
+struct comms_splits {
+	const s64 *in;
+	const s64 *out;
+	u64 in_cnt;
+	u64 out_cnt;
+};
+
+/*
+ * An exported c10 symbol: global if PyTorch is linked into the binary, else
+ * found among the dependencies of the library with RecordFunction (libc10.so).
+ */
+static void *torch_dlsym(const char *name)
+{
+	void *sym = dlsym(RTLD_DEFAULT, name);
+	Dl_info info;
+	void *lib;
+
+	if (sym || !dladdr(rf_add_global_callback, &info) || !info.dli_fname)
+		return sym;
+	lib = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+	if (!lib)
+		return NULL;
+	sym = dlsym(lib, name);
+	dlclose(lib);
+	return sym;
+}
+
+/* a std::string's data, NULL if it doesn't look like one */
+static const char *comms_str(const struct cxx_string *s)
+{
+	if (bad_ptr(s->data) || s->len > COMMS_STR_MAX_LEN || s->len > (s->data == s->buf ? 15 : s->cap) ||
+	    s->data[s->len] != '\0')
+		return NULL;
+	return s->data;
+}
+
+/* string offset, 0 for an empty string or one not fitting the pool */
+static u32 comms_intern(const char *s)
+{
+	int off = s[0] ? strpool__intern(torch_respool_strs, s) : 0;
+
+	return off < 0 ? 0 : off;
+}
+
+/* a std::vector<int64_t> of split sizes, false if it doesn't look like one */
+static bool comms_splits(const struct cxx_vector *v, const s64 **elems, u64 *cnt)
+{
+	const s64 *begin = v->begin;
+	const s64 *end = v->end;
+
+	*elems = begin;
+	*cnt = 0;
+	if (!begin)
+		return !end && !v->cap_end;
+	if (bad_ptr(begin) || bad_ptr(end) || end < begin || v->cap_end < v->end || end - begin > COMMS_SPLITS_MAX_CNT)
+		return false;
+
+	*cnt = end - begin;
+	for (u64 i = 0; i < *cnt && i < WPYTORCH_COMMS_LIST_MAX; i++) {
+		if (begin[i] < 0)
+			return false;
+	}
+	return true;
+}
+
+/* fills c and sp from the op's ParamCommsDebugInfo; false if it has none or it is dropped */
+static bool rf_read_comms(struct wpytorch_comms *c, struct comms_splits *sp)
+{
+	const struct param_comms_debug_info *pc;
+	const char *coll, *pg_name, *pg_desc;
+
+	if (__atomic_load_n(&torch_comms_broken, __ATOMIC_RELAXED))
+		return false;
+	pc = debug_info_get(torch_comms_kind);
+	if (!pc)
+		return false;
+	if (bad_ptr(pc))
+		goto mismatch;
+
+	/* plain fields first, so a different layout is mostly caught before following any pointer */
+	if (pc->world_size < 0 || pc->world_size > COMMS_GROUP_MAX_SIZE || pc->in_nelems < 0 || pc->out_nelems < 0 ||
+	    pc->dtype >= 64 || pc->async > 1 || pc->p2p > 1 || pc->seq < -1)
+		goto mismatch;
+	coll = comms_str(&pc->coll_name);
+	pg_name = comms_str(&pc->pg_name);
+	pg_desc = comms_str(&pc->pg_desc);
+	if (!coll || !pg_name || !pg_desc || !comms_splits(&pc->in_splits, &sp->in, &sp->in_cnt) ||
+	    !comms_splits(&pc->out_splits, &sp->out, &sp->out_cnt))
+		goto mismatch;
+
+	*c = (struct wpytorch_comms){
+		.coll_name_off = comms_intern(coll),
+		.pg_name_off = comms_intern(pg_name),
+		.pg_desc_off = comms_intern(pg_desc),
+		.rank = pc->rank,
+		.group_size = pc->world_size,
+		.global_rank_start = pc->global_rank_start,
+		.global_rank_stride = pc->global_rank_stride,
+		.dtype = pc->dtype,
+		.flags = (pc->async ? WPYTORCH_COMMS_ASYNC : 0) | (pc->p2p ? WPYTORCH_COMMS_P2P : 0),
+		.in_nelems = pc->in_nelems,
+		.out_nelems = pc->out_nelems,
+		.seq = pc->seq,
+	};
+	if (!__atomic_load_n(&torch_comms_seen, __ATOMIC_RELAXED))
+		__atomic_store_n(&torch_comms_seen, true, __ATOMIC_RELAXED);
+	return true;
+
+mismatch:
+	/* once an op passed the layout check, a mismatch only drops the op's comms */
+	if (!__atomic_load_n(&torch_comms_seen, __ATOMIC_RELAXED)) {
+		if (!__atomic_exchange_n(&torch_comms_broken, true, __ATOMIC_RELAXED)) {
+			run_ctx->pytorch_comms_disabled = true;
+			elog("Unexpected PyTorch ParamCommsDebugInfo layout, disabling comms capture\n");
+		}
+		return false;
+	}
+	__atomic_add_fetch(&run_ctx->pytorch_comms_drop_cnt, 1, __ATOMIC_RELAXED);
+	return false;
+}
+
+/* split count, then the first up to WPYTORCH_COMMS_LIST_MAX split sizes */
+static void enc_splits(struct enc *w, const s64 *elems, u64 cnt)
+{
+	enc_uvarint(w, cnt);
+	for (u64 i = 0; i < cnt && i < WPYTORCH_COMMS_LIST_MAX; i++)
+		enc_uvarint(w, elems[i]);
+}
+
+/*
+ * Returns ev extended with the op's inputs and, if comms is set, its comms, as
+ * a per-thread ENTRY_EXT record (see struct wpytorch_entry_ext), or ev itself
+ * if there is nothing to extend it with.
+ */
+static const struct wpytorch_event *rf_encode_ext(const void *record_fn, const struct wpytorch_event *ev, bool comms)
+{
+	struct enc w[NR_WPYTORCH_PAYLOADS] = {};
+	enum wpytorch_part parts = 0;
+	struct wpytorch_entry_ext *ext;
+	struct wpytorch_event *rec;
+	struct wpytorch_comms c;
+	struct comms_splits sp;
+	u8 *p;
+
+	if (comms && rf_read_comms(&c, &sp))
+		parts |= WPYTORCH_PART_COMMS;
+	if (torch_inputs && rf_encode_inputs(record_fn, w))
+		parts |= torch_inputs;
+	if (parts == 0)
+		return ev;
+
+	/* seq_nr and rf_tid stay 0 if the op has no sequence number */
+	rec = &torch_ext_buf()->rec.ev;
+	*rec = *ev;
+	rec->what = WPYTORCH_ENTRY_EXT;
+	ext = (void *)rec + WPYTORCH_EVENT_SEQ_SZ;
+	*ext = (struct wpytorch_entry_ext){ .parts = parts };
+	/* COMMS is the only part with fixed-size data, which goes right after the header */
+	if (parts & WPYTORCH_PART_COMMS)
+		*(struct wpytorch_comms *)(ext + 1) = c;
+	p = (void *)wpytorch_ext_payloads(ext);
+	if (parts & WPYTORCH_PART_INPUTS) {
+		for (int i = 0; i < NR_INPUT_PAYLOADS; i++) {
+			ext->lens[i] = w[i].len;
+			memcpy(p, w[i].buf, w[i].len);
+			p += w[i].len;
+		}
+	}
+	if ((parts & WPYTORCH_PART_COMMS) && (sp.in_cnt || sp.out_cnt)) {
+		struct enc *s = &w[WPYTORCH_PAYLOAD_SPLITS];
+
+		*s = (struct enc){ .buf = p, .cap = WPYTORCH_COMMS_SPLITS_MAX_SZ };
+		enc_splits(s, sp.in, sp.in_cnt);
+		enc_splits(s, sp.out, sp.out_cnt);
+		ext->lens[WPYTORCH_PAYLOAD_SPLITS] = s->len;
+		p += s->len;
+	}
+	memset(p, 0, (void *)rec + wpytorch_event_sz(rec) - (void *)p);
+	return rec;
 }
 
 /*
@@ -584,7 +814,8 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 		ev.rf_tid = fwd_tid ? -(s16)fwd_tid : (s16)*(const u64 *)(record_fn + RF_OFF_THREAD_ID);
 	}
 
-	const struct wpytorch_event *rec = torch_inputs ? rf_encode_inputs(record_fn, &ev) : &ev;
+	bool comms = torch_comms && ev.name_off == torch_comms_name_off;
+	const struct wpytorch_event *rec = torch_inputs || comms ? rf_encode_ext(record_fn, &ev, comms) : &ev;
 	chunker_write(&torch_chunker, rec, wpytorch_event_sz(rec), ts);
 
 	*(void **)ret_slot = NULL;
@@ -968,6 +1199,26 @@ int pytorch_session_setup(int events_fd, int respool_fd, unsigned long *sym_addr
 	}
 	if (torch_inputs)
 		vlog("PyTorch op inputs capture:%s\n", parts_str);
+
+	torch_comms = false;
+	torch_comms_broken = false;
+	torch_comms_seen = false;
+	if (parts & WPYTORCH_PART_COMMS) {
+		/* c10::DebugInfoKind::PARAM_COMMS_INFO, an exported object since PyTorch 2026-05 */
+		const uintptr_t *kind = torch_dlsym("_ZN3c1013DebugInfoKind16PARAM_COMMS_INFOE");
+		int off = strpool__intern(torch_respool_strs, "record_param_comms");
+
+		debug_info_get = torch_dlsym("_ZN3c1020ThreadLocalDebugInfo3getENS_13DebugInfoKindE");
+		if (!kind || !debug_info_get) {
+			run_ctx->pytorch_comms_disabled = true;
+			elog("PyTorch too old for comms capture (needs 2026-05 or newer), not capturing comms\n");
+		} else if (off > 0) {
+			torch_comms_kind = *kind;
+			torch_comms_name_off = off;
+			torch_comms = true;
+			vlog("PyTorch comms capture on\n");
+		}
+	}
 
 	err = chunker_init(&torch_chunker, events_fd, INJ_FEAT_PYTORCH, TORCH_DUMP_BUF_SZ);
 	if (err)
