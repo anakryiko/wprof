@@ -408,14 +408,18 @@ static struct chunk_buf *chunker_next_buf(struct chunker *chunker, struct chunk_
 /*
  * The event write path runs on many tracee threads. Each thread appends records
  * to its own buffer and, once it's full, queues it for the worker to write out
- * and continues in an empty one (see chunker_next_buf()).
+ * and continues in an empty one (see chunker_next_buf()). chunker_reserve()
+ * returns where the caller writes a record of sz bytes, before its next chunker
+ * call, or NULL if chunkers are disabled; chunker_trim() gives back the last sz
+ * bytes of that record.
  */
-void chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
+void *chunker_reserve(struct chunker *chunker, size_t sz, u64 ts)
 {
 	struct chunk_buf **tb, *b;
+	void *rec;
 
 	if (chunkers_disabled)
-		return;
+		return NULL;
 
 	tb = &chunker_tbufs[chunker->slot];
 	b = *tb;
@@ -423,11 +427,24 @@ void chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
 		b = chunker_next_buf(chunker, b);
 		*tb = b;
 	}
-	memcpy(b->data + b->len, rec, sz);
+	rec = b->data + b->len;
 	b->len += sz;
 	b->event_cnt++;
 	if (ts > b->max_ts)
 		b->max_ts = ts;
+	return rec;
+}
+
+void chunker_trim(struct chunker *chunker, size_t sz)
+{
+	chunker_tbufs[chunker->slot]->len -= sz;
+}
+
+void chunker_write(struct chunker *chunker, const void *rec, size_t sz, u64 ts)
+{
+	void *dst = chunker_reserve(chunker, sz, ts);
+	if (dst)
+		memcpy(dst, rec, sz);
 }
 
 /* Install a freshly received chunk fd (CHUNK_FD) as feature's next spare. Consumes fd. */
