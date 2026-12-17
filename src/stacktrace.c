@@ -21,6 +21,8 @@
 #include "ksyms.h"
 #include "utrace_cfg.h"
 #include "utrace.h"
+#include "inject.h"
+#include "injmgr.h"
 
 #include "blazesym.h"
 #include "../libbpf/src/strset.h"
@@ -729,6 +731,57 @@ static int process_stack_trace(struct symb_state *state, const struct wprof_even
 	return 0;
 }
 
+/*
+ * libwprofinj.so is unloaded from injectees before symbolization and its
+ * RecordFunction trampoline copy lives in anonymous memory, so symbolize
+ * addresses in either against wprof's embedded copy of libwprofinj.so.
+ */
+static void symbolize_injectee(struct blaze_symbolizer *symbolizer, int pid, const u64 *addrs, size_t addr_cnt,
+			       uint64_t *offs, const struct blaze_sym **usyms)
+{
+	const struct inj_run_ctx *ctx = injmgr_find_ctx(pid);
+	struct blaze_symbolize_src_elf src = {
+		.type_size = sizeof(src),
+		.debug_syms = true,
+	};
+
+	if (!ctx || ctx->lib_start == 0)
+		return;
+	src.path = wprof_injectee_path();
+	if (!src.path)
+		return;
+
+	struct {
+		u64 start, end, vaddr;
+	} ranges[] = {
+		{ ctx->lib_start, ctx->lib_end, 0 },
+		{ ctx->tramp_start, ctx->tramp_end, ctx->tramp_src - ctx->lib_start },
+	};
+
+	for (int r = 0; r < ARRAY_SIZE(ranges); r++) {
+		size_t lo = 0, cnt = 0;
+
+		for (; lo < addr_cnt && addrs[lo] < ranges[r].start; lo++)
+			;
+		for (; lo + cnt < addr_cnt && addrs[lo + cnt] < ranges[r].end; cnt++)
+			offs[cnt] = addrs[lo + cnt] - ranges[r].start + ranges[r].vaddr;
+		if (cnt == 0)
+			continue;
+
+		const struct blaze_syms *syms = blaze_symbolize_elf_virt_offsets(symbolizer, &src, offs, cnt);
+		if (!syms) {
+			src.debug_syms = false;
+			syms = blaze_symbolize_elf_virt_offsets(symbolizer, &src, offs, cnt);
+		}
+		if (!syms) {
+			eprintf("Failed to symbolize libwprofinj.so addresses: %s\n", blaze_err_str(blaze_err_last()));
+			continue;
+		}
+		for (size_t i = 0; i < cnt; i++)
+			usyms[lo + i] = &syms->syms[i];
+	}
+}
+
 int process_stack_traces(struct worker_state *workers, int worker_cnt, FILE *stacks_dump)
 {
 	struct symb_state _state = {}, *state = &_state;
@@ -836,6 +889,8 @@ skip_ksyms:
 
 	int mapped_fr_idx = 1;
 	u64 *addrs = NULL;
+	uint64_t *offs = NULL;
+	const struct blaze_sym **usyms = NULL;
 	size_t addr_cap = 0;
 	for (int start = 0, end = 1; end <= state->sframe_cnt; end++) {
 		if (end < state->sframe_cnt && state->sframe_idx[start].pid == state->sframe_idx[end].pid)
@@ -844,6 +899,8 @@ skip_ksyms:
 		if (end - start > addr_cap) {
 			addr_cap = end - start;
 			addrs = realloc(addrs, sizeof(*addrs) * addr_cap);
+			offs = realloc(offs, sizeof(*offs) * addr_cap);
+			usyms = realloc(usyms, sizeof(*usyms) * addr_cap);
 		}
 
 		size_t addr_cnt = 0;
@@ -923,6 +980,11 @@ skip_ksyms:
 				state->sframe_idx[start].pid, addr_cnt, berr_str, berr);
 		}
 
+		for (int i = 0; i < addr_cnt; i++)
+			usyms[i] = syms ? &syms->syms[i] : NULL;
+		if (!is_kernel)
+			symbolize_injectee(symbolizer, state->sframe_idx[start].pid, addrs, addr_cnt, offs, usyms);
+
 		for (int i = 0, j = 0; i < end - start; i++) {
 			if (i > 0 && state->sframe_idx[start + i - 1].addr == state->sframe_idx[start + i].addr) {
 				state->sframe_idx[start + i].sym = state->sframe_idx[start + i - 1].sym;
@@ -932,9 +994,9 @@ skip_ksyms:
 				continue;
 			}
 
-			if (syms) {
-				const struct blaze_sym *sym = &syms->syms[j];
+			const struct blaze_sym *sym = usyms[j];
 
+			if (sym) {
 				for (int k = 0, n = 1 + sym->inlined_cnt; k < n; k++) {
 					const char *func_name = k == 0 ? sym->name : sym->inlined[k - 1].name;
 					const char *src_path = k == 0 ? sym->code_info.file : sym->inlined[k -1].code_info.file;
@@ -960,8 +1022,7 @@ skip_ksyms:
 					hdr.frame_cnt += 1;
 				}
 
-				state->sframe_idx[start + i].sym = &syms->syms[j];
-				j++;
+				state->sframe_idx[start + i].sym = sym;
 			} else {
 				struct wstack_frame frm = {
 					.func_offset = state->sframe_idx[start + i].addr,
@@ -980,6 +1041,8 @@ skip_ksyms:
 
 				hdr.frame_cnt += 1;
 			}
+
+			j++;
 		}
 #if 0
 		int pid_of_interest = 869620;
@@ -1030,6 +1093,8 @@ skip_ksyms:
 	}
 	blaze_symbolizer_free(symbolizer);
 	free(addrs);
+	free(offs);
+	free(usyms);
 
 	u64 symb_end_ns = ktime_now_ns();
 	wprintf("Symbolized %zu user and %zu kernel UNIQUE addresses (%zu total, failed %zu) in %.3lfs.\n",

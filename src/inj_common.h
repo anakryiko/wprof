@@ -122,6 +122,13 @@ struct inj_run_ctx {
 	long pytorch_event_cnt;		/* captured events */
 	long pytorch_byte_sz;		/* captured event bytes */
 	long pytorch_str_drop_cnt;	/* strings not fitting into the string pool */
+
+	/* libwprofinj.so and RecordFunction trampoline copy addresses, for stack symbolization */
+	u64 lib_start;			/* ELF virtual address 0 */
+	u64 lib_end;
+	u64 tramp_start;
+	u64 tramp_end;
+	u64 tramp_src;			/* trampoline code inside libwprofinj.so */
 };
 
 /*

@@ -141,6 +141,28 @@ const char *wprof_injectee_build_id(void)
 	return res;
 }
 
+const char *wprof_injectee_path(void)
+{
+	static char path[32];
+
+	if (path[0])
+		return path;
+
+	int fd = sys_memfd_create("wprofinj-symbolize", MFD_CLOEXEC);
+	if (fd < 0) {
+		eprintf("Failed to create memfd for libwprofinj.so: %d\n", -errno);
+		return NULL;
+	}
+	if (write(fd, libwprofinj_so_start, libwprofinj_so_sz) != libwprofinj_so_sz) {
+		eprintf("Failed to write libwprofinj.so to memfd: %d\n", -errno);
+		close(fd);
+		return NULL;
+	}
+
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	return path;
+}
+
 extern char __inj_call[];
 extern char __inj_call_end[];
 extern char __inj_trap[];
