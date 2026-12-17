@@ -743,7 +743,7 @@ static void enc_splits(struct enc *w, const s64 *elems, u64 cnt)
  */
 static const struct wpytorch_event *rf_encode_ext(const void *record_fn, const struct wpytorch_event *ev, bool comms)
 {
-	struct enc w[NR_WPYTORCH_PAYLOADS] = {};
+	struct enc w[NR_WPYTORCH_PAYLOADS];
 	enum wpytorch_part parts = 0;
 	struct wpytorch_entry_ext *ext;
 	struct wpytorch_event *rec;
