@@ -189,6 +189,9 @@ struct task_state {
 	/* PyTrace/PyTorch slice nesting state */
 	int pytrace_depth;
 	int pytorch_depth;
+	/* innermost open record_param_comms op with comms, and ops opened in it since */
+	const struct wevent *comms_op;
+	int comms_op_depth;
 	struct uscope_entry *uscope;
 	int uscope_cnt, uscope_cap;
 	/* utrace spans with a templated id that are open on this thread */
@@ -517,6 +520,7 @@ static inline u64 cuda_corr_key(u32 pid, u32 corr_id)
 
 struct cuda_corr_info {
 	u64 api_ts;
+	const struct wevent *comms_op;	/* record_param_comms op the API call was made in */
 };
 
 static struct cuda_corr_info *cuda_corr_get(u32 pid, u32 corr_id)
@@ -531,6 +535,15 @@ static struct cuda_corr_info *cuda_corr_get(u32 pid, u32 corr_id)
 	hashmap__set(cuda_corrs, key, info, NULL, NULL);
 
 	return info;
+}
+
+static const struct wevent *cuda_corr_comms_op(u32 pid, u32 corr_id)
+{
+	struct cuda_corr_info *info;
+
+	if (hashmap__find(cuda_corrs, cuda_corr_key(pid, corr_id), &info))
+		return info->comms_op;
+	return NULL;
 }
 
 static struct cuda_corr_info *cuda_corr_pop(u32 pid, u32 corr_id)
@@ -4480,6 +4493,7 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 
 	const char *name = cuda_kern_name_demangled ?: cuda_kern_name;
 	pb_iid name_iid = emit_intern_str(&em.name_iids, name);
+	const struct wevent *comms_op = cuda_corr_comms_op(task.pid, cu->corr_id);
 
 	emit_slice_begin(track_uuid, clamp_ts(e->ts), iid_str(name_iid, name), IID_CAT_CUDA_KERNEL) {
 		if (name != cuda_kern_name) {
@@ -4518,6 +4532,8 @@ static void emit_cuda_kernel(struct worker_state *w, const struct wevent *e)
 				emit_kv_int(IID_ANNK_CUDA_CLUSTER_Z, cu->cluster_z);
 			}
 		}
+		if (comms_op)
+			emit_pytorch_comms(hdr, comms_op);
 
 		emit_flow_id2(FLOW_CUDA, task.pid, cu->corr_id);
 	}
@@ -4530,6 +4546,7 @@ static void emit_cuda_kernel_json(struct worker_state *w, const struct wevent *e
 	struct json_state *j = &js;
 	const struct wevent_cuda_kernel *cu = &e->cuda_kernel;
 	struct wprof_task task = wevent_resolve_task(w->dump_hdr, e->task_id);
+	const struct wevent *comms_op;
 
 	json_obj_start(j);
 	json_kv_ts(j, "ts", clamp_ts(e->ts) - env.sess_start_ts);
@@ -4575,6 +4592,9 @@ static void emit_cuda_kernel_json(struct worker_state *w, const struct wevent *e
 			json_arr_end(j);
 		}
 	}
+	comms_op = cuda_corr_comms_op(task.pid, cu->corr_id);
+	if (comms_op)
+		emit_pytorch_comms_json(j, w->dump_hdr, comms_op);
 	json_obj_end(j);
 }
 
@@ -4977,9 +4997,13 @@ static int process_cuda_api(struct worker_state *w, const struct wevent *e)
 		return 0;
 
 	if (e->cuda_api.corr_id != 0) {
-		/* remember host-side API call timestamp */
+		/* remember host-side API call timestamp, and the comms op it was made in */
 		struct cuda_corr_info *ci = cuda_corr_get(task.pid, e->cuda_api.corr_id);
+		struct task_state *st = task_state_try_get(w, &task);
+
 		ci->api_ts = e->ts;
+		if (st)
+			ci->comms_op = st->comms_op;
 	}
 
 	if (env.json_path)
@@ -5459,6 +5483,25 @@ static void emit_pytorch_event_json(struct worker_state *w, const struct wevent 
 	json_obj_end(j);
 }
 
+/* track the innermost record_param_comms op open on a thread, for kernels launched in it */
+static void pytorch_track_comms_op(struct task_state *st, const struct wevent *e)
+{
+	const struct wpytorch_entry_ext *ext;
+
+	if (e->kind == EV_PYTORCH_ENTRY && pytorch_comms(e, &ext)) {
+		st->comms_op = e;
+		st->comms_op_depth = 0;
+	} else if (!st->comms_op) {
+		return;
+	} else if (e->kind == EV_PYTORCH_ENTRY) {
+		st->comms_op_depth++;
+	} else if (st->comms_op_depth > 0) {
+		st->comms_op_depth--;
+	} else {
+		st->comms_op = NULL;
+	}
+}
+
 static int process_pytorch(struct worker_state *w, const struct wevent *e)
 {
 	if (!env.capture_pytorch)
@@ -5467,6 +5510,8 @@ static int process_pytorch(struct worker_state *w, const struct wevent *e)
 	struct wprof_task task = wevent_resolve_task(w->dump_hdr, e->task_id);
 	if (!should_trace_task(&task))
 		return 0;
+
+	pytorch_track_comms_op(task_state(w, &task), e);
 
 	if (!is_ts_in_range(e->ts))
 		return 0;

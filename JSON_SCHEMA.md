@@ -771,6 +771,10 @@ Launch attributes (absent in data captured by older wprof versions):
 With older CUPTI, `graph_*` and `cluster` are absent, `channel_id` is 0 and
 `channel_type` is `"unknown"`.
 
+With `-f py-torch-comms`, kernels launched by a collective also get its `comms`
+object (see `pytorch_entry`), so a collective's kernels can be matched up across
+ranks by `comms_id`.
+
 ```json
 {
   "ts": 1.000250000,
@@ -1071,7 +1075,8 @@ ranks, message sizes, and sequence number.
 
 `comms_id` is Kineto's `Comms Id`, so a collective call can be matched up
 across ranks and with Kineto traces. In Perfetto traces, the fields are args
-of the op's slice, nested under `comms`.
+of the op's slice and of the slices of kernels it launched, nested under
+`comms`.
 
 ```json
 {
