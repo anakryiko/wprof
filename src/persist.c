@@ -948,6 +948,150 @@ static bool persist_rf_seq(struct persist_state *ps, const struct wpytorch_event
 	return true;
 }
 
+/* walks an ENTRY_EXT record's input stream (see struct wpytorch_wire_ext), sorting its bytes into input payloads */
+struct in_split {
+	const u8 *p;
+	const u8 *end;
+	u8 *dst[WPYTORCH_PAYLOAD_SPLITS];	/* where each payload's bytes go, NULL to only count them */
+	u16 lens[WPYTORCH_PAYLOAD_SPLITS];
+};
+
+static void split_take(struct in_split *s, enum wpytorch_payload payload, size_t n)
+{
+	n = min(n, s->end - s->p);
+	if (s->dst[payload]) {
+		memcpy(s->dst[payload], s->p, n);
+		s->dst[payload] += n;
+	}
+	s->lens[payload] += n;
+	s->p += n;
+}
+
+static u8 split_byte(struct in_split *s, enum wpytorch_payload payload)
+{
+	u8 b = s->p < s->end ? *s->p : 0;
+
+	split_take(s, payload, 1);
+	return b;
+}
+
+static u64 split_uvarint(struct in_split *s, enum wpytorch_payload payload)
+{
+	u64 v = 0;
+
+	for (int shift = 0; shift < 64; shift += 7) {
+		u8 b = split_byte(s, payload);
+
+		v |= (u64)(b & 0x7f) << shift;
+		if (!(b & 0x80))
+			break;
+	}
+	return v;
+}
+
+static void split_shape(struct in_split *s, int rank, enum wpytorch_part parts)
+{
+	if (!(parts & WPYTORCH_PART_SHAPES))
+		return;
+	for (int i = 0; i < rank; i++)
+		split_uvarint(s, WPYTORCH_PAYLOAD_DIMS);
+	for (int i = 0; i < rank; i++)
+		split_uvarint(s, WPYTORCH_PAYLOAD_STRIDES);
+}
+
+static void split_scalar(struct in_split *s, int kind)
+{
+	if (kind == WPYTORCH_IN_INT)
+		split_uvarint(s, WPYTORCH_PAYLOAD_VALS);
+	else
+		split_take(s, WPYTORCH_PAYLOAD_VALS, kind == WPYTORCH_IN_DOUBLE ? 8 : 1);
+}
+
+static void split_inputs(struct in_split *s, enum wpytorch_part parts)
+{
+	u64 cnt = split_uvarint(s, WPYTORCH_PAYLOAD_TAGS);
+
+	for (u64 i = 0; i < cnt && s->p < s->end; i++) {
+		u8 tag = split_byte(s, WPYTORCH_PAYLOAD_TAGS);
+		int kind = tag & 0xf;
+		u64 n;
+
+		switch (kind) {
+		case WPYTORCH_IN_TENSOR:
+			split_shape(s, tag >> 4, parts);
+			if (parts & WPYTORCH_PART_TYPES)
+				split_take(s, WPYTORCH_PAYLOAD_TYPES, 1);
+			break;
+		case WPYTORCH_IN_TENSOR_LIST:
+			n = split_uvarint(s, WPYTORCH_PAYLOAD_TAGS);
+			for (u64 k = 0; k < n && k < WPYTORCH_INPUT_LIST_MAX; k++)
+				split_shape(s, split_byte(s, WPYTORCH_PAYLOAD_TAGS), parts);
+			break;
+		case WPYTORCH_IN_INT:
+		case WPYTORCH_IN_DOUBLE:
+		case WPYTORCH_IN_BOOL:
+			if (parts & WPYTORCH_PART_VALS)
+				split_scalar(s, kind);
+			break;
+		case WPYTORCH_IN_INT_LIST:
+		case WPYTORCH_IN_DOUBLE_LIST:
+		case WPYTORCH_IN_BOOL_LIST:
+			if (!(parts & WPYTORCH_PART_VALS))
+				break;
+			n = split_uvarint(s, WPYTORCH_PAYLOAD_VALS);
+			/* list kinds are their element kinds + 3 */
+			for (u64 k = 0; k < n && s->p < s->end; k++)
+				split_scalar(s, kind - 3);
+			break;
+		}
+	}
+}
+
+/*
+ * Converts an ENTRY_EXT record's extension (see struct wpytorch_wire_ext) to
+ * the data file's (see struct wpytorch_entry_ext), which is decoded only at
+ * emit time, moving comms strings over to the data file's string table.
+ * Returns its size with padding.
+ */
+static size_t persist_pytorch_ext(struct persist_state *ps, const struct wpytorch_wire_ext *x,
+				  struct wpytorch_entry_ext *ext, const char *strs)
+{
+	const void *fixed = x + 1;
+	const u8 *in = fixed + wpytorch_ext_fixed_sz(x->parts);
+	struct in_split cnt = { .p = in, .end = in + x->inputs_len }, cp = cnt;
+	size_t sz;
+	u8 *p;
+
+	*ext = (struct wpytorch_entry_ext){ .parts = x->parts };
+	p = (u8 *)(ext + 1);
+	if (x->parts & WPYTORCH_PART_COMMS) {
+		struct wpytorch_comms *c = (void *)p;
+
+		memcpy(c, fixed, sizeof(*c));
+		c->coll_name_off = c->coll_name_off ? persist_stroff(ps, strs + c->coll_name_off) : 0;
+		c->pg_name_off = c->pg_name_off ? persist_stroff(ps, strs + c->pg_name_off) : 0;
+		c->pg_desc_off = c->pg_desc_off ? persist_stroff(ps, strs + c->pg_desc_off) : 0;
+		p += sizeof(*c);
+	}
+
+	/* payload sizes first, then their bytes */
+	split_inputs(&cnt, x->parts);
+	for (int i = 0; i < WPYTORCH_PAYLOAD_SPLITS; i++) {
+		ext->lens[i] = cnt.lens[i];
+		cp.dst[i] = p;
+		p += cnt.lens[i];
+	}
+	split_inputs(&cp, x->parts);
+
+	ext->lens[WPYTORCH_PAYLOAD_SPLITS] = x->splits_len;
+	memcpy(p, in + x->inputs_len, x->splits_len);
+	p += x->splits_len;
+
+	sz = wpytorch_entry_ext_padded_sz(ext);
+	memset(p, 0, (void *)ext + sz - (void *)p);
+	return sz;
+}
+
 /* off is where dst will be written, relative to the start of events */
 int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event *e, struct wevent *dst,
 			  u64 off, int host_pid, int ns_pid, const char *proc_name, const char *strs)
@@ -969,24 +1113,9 @@ int persist_pytorch_event(struct persist_state *ps, const struct wpytorch_event 
 	if (persist_rf_seq(ps, e, dst, off, host_pid, ti))
 		dst->sz = WEVENT_RF_SEQ_SZ;
 
-	/*
-	 * The extension is kept as recorded (header, fixed-size data, payloads, zero
-	 * padding to 8) and decoded only at emit time, except comms strings are moved
-	 * over to the data file's string table.
-	 */
 	if (wpytorch_has_ext(e)) {
-		size_t in_sz = wpytorch_entry_ext_padded_sz(wpytorch_entry_ext(e));
-
-		memcpy(&dst->rf.ext, wpytorch_entry_ext(e), in_sz);
 		dst->flags |= WEF_PYTORCH_EXT;
-		dst->sz = WEVENT_RF_SEQ_SZ + in_sz;
-
-		struct wpytorch_comms *c = (void *)wpytorch_ext_comms(&dst->rf.ext);
-		if (c) {
-			c->coll_name_off = c->coll_name_off ? persist_stroff(ps, strs + c->coll_name_off) : 0;
-			c->pg_name_off = c->pg_name_off ? persist_stroff(ps, strs + c->pg_name_off) : 0;
-			c->pg_desc_off = c->pg_desc_off ? persist_stroff(ps, strs + c->pg_desc_off) : 0;
-		}
+		dst->sz = WEVENT_RF_SEQ_SZ + persist_pytorch_ext(ps, wpytorch_wire_ext(e), &dst->rf.ext, strs);
 	}
 
 	return dst->sz;

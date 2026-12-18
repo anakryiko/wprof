@@ -70,7 +70,8 @@ enum wpytorch_payload {
 };
 
 /*
- * Extension of an ENTRY_EXT record, laid out after struct wpytorch_event as:
+ * Extension of an ENTRY_EXT op entry in the data file, laid out after the
+ * entry as:
  *
  *   struct wpytorch_entry_ext
  *   fixed-size data of each set part that has any, in part bit order, each
@@ -84,6 +85,24 @@ enum wpytorch_payload {
 struct wpytorch_entry_ext {
 	u16 parts;			/* captured parts, enum wpytorch_part bits */
 	u16 lens[NR_WPYTORCH_PAYLOADS];	/* payload sizes, in enum wpytorch_payload order */
+	u16 reserved;			/* zero */
+};
+
+/*
+ * Extension of an ENTRY_EXT record as the injectee writes it, after the op
+ * name: struct wpytorch_wire_ext, the parts' fixed-size data as in struct
+ * wpytorch_entry_ext, the input stream, the SPLITS payload, zero padding to 8
+ * bytes. The input stream has what goes into the input payloads written in
+ * one pass over the inputs, each input's parts together: the input count,
+ * then per input its tag byte and, for a TENSOR, its dims, strides and types
+ * bytes; for a TENSOR_LIST, the tensor count and, per recorded tensor, its
+ * rank byte, dims and strides; for a scalar or scalar list, its vals bytes.
+ * Merge splits it into the payloads of struct wpytorch_entry_ext.
+ */
+struct wpytorch_wire_ext {
+	u16 parts;			/* captured parts, enum wpytorch_part bits */
+	u16 inputs_len;			/* input stream bytes */
+	u16 splits_len;			/* SPLITS payload bytes */
 	u16 reserved;			/* zero */
 };
 
@@ -165,7 +184,7 @@ struct wpytorch_data_hdr {
  * ENTRY_EXT records carry the autograd fields after name_len (seq_nr is 0
  * in ENTRY_EXT of an op without one), all others end right after name_len.
  * The op name follows, NUL-terminated and zero-padded to 8 bytes, and in
- * ENTRY_EXT then its extension (see struct wpytorch_entry_ext), padded to 8
+ * ENTRY_EXT then its extension (see struct wpytorch_wire_ext), padded to 8
  * bytes. seq_nr and rf_tid must only be accessed if wpytorch_has_seq().
  *
  * WPYTORCH_ENTRY_SEQ is the ENTRY of an op that has an autograd sequence number.
@@ -201,11 +220,9 @@ _Static_assert(sizeof(struct wpytorch_event) == 24, "seq_nr and rf_tid must pack
 /* op name bytes at most, NUL included; longer names are cut short to end with "..." */
 #define WPYTORCH_NAME_MAX_SZ	8192
 
-/* ENTRY_EXT extension, padded */
+/* ENTRY_EXT extension in the data file, padded */
 #define WPYTORCH_MAX_EXT_SZ	(sizeof(struct wpytorch_entry_ext) + sizeof(struct wpytorch_comms) +			\
 				 WPYTORCH_INPUTS_MAX_SZ + WPYTORCH_COMMS_SPLITS_MAX_SZ + 8)
-
-#define WPYTORCH_MAX_EVENT_SZ	(WPYTORCH_EVENT_SEQ_SZ + WPYTORCH_NAME_MAX_SZ + WPYTORCH_MAX_EXT_SZ)
 
 static inline bool wpytorch_has_ext(const struct wpytorch_event *e)
 {
@@ -233,7 +250,7 @@ static inline const char *wpytorch_event_name(const struct wpytorch_event *e)
 	return (const void *)e + wpytorch_event_hdr_sz(e);
 }
 
-static inline const struct wpytorch_entry_ext *wpytorch_entry_ext(const struct wpytorch_event *e)
+static inline const struct wpytorch_wire_ext *wpytorch_wire_ext(const struct wpytorch_event *e)
 {
 	return (const void *)e + WPYTORCH_EVENT_SEQ_SZ + wpytorch_name_sz(e->name_len);
 }
@@ -272,11 +289,17 @@ static inline size_t wpytorch_entry_ext_padded_sz(const struct wpytorch_entry_ex
 	return (wpytorch_entry_ext_sz(ext) + 7) & ~7UL;
 }
 
+/* with its padding */
+static inline size_t wpytorch_wire_ext_sz(const struct wpytorch_wire_ext *x)
+{
+	return (sizeof(*x) + wpytorch_ext_fixed_sz(x->parts) + x->inputs_len + x->splits_len + 7) & ~7UL;
+}
+
 static inline size_t wpytorch_event_sz(const struct wpytorch_event *e)
 {
 	size_t sz = wpytorch_event_hdr_sz(e) + wpytorch_name_sz(e->name_len);
 	if (wpytorch_has_ext(e))
-		sz += wpytorch_entry_ext_padded_sz(wpytorch_entry_ext(e));
+		sz += wpytorch_wire_ext_sz(wpytorch_wire_ext(e));
 	return sz;
 }
 

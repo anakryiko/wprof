@@ -307,8 +307,8 @@ struct wevent {
 			/*
 			 * Optional tail after that, only on PYTORCH_ENTRY with
 			 * WEF_PYTORCH_EXT set (with zeroed sequence fields if the op
-			 * has no sequence number): the extension as recorded in the
-			 * tracee, see struct wpytorch_entry_ext.
+			 * has no sequence number): the extension, see struct
+			 * wpytorch_entry_ext.
 			 */
 			struct wpytorch_entry_ext ext;
 		} rf;
