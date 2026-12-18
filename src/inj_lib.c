@@ -428,6 +428,8 @@ void *chunker_reserve(struct chunker *chunker, size_t sz, u64 ts)
 		*tb = b;
 	}
 	rec = b->data + b->len;
+	__builtin_prefetch(rec + 256, 1);
+	__builtin_prefetch(rec + 320, 1);
 	b->len += sz;
 	b->event_cnt++;
 	if (ts > b->max_ts)
