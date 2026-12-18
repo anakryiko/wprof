@@ -187,10 +187,10 @@ struct tensor_info {
 enum { TI_OK, TI_SKIP, TI_BAD };
 
 /*
- * Check the layout guess against the tensor: numel_ must be the product of
- * sizes, dtype a ScalarType and device_opt_'s engaged flag a bool. Sizes
- * behind a pointer (more than 5 dims) are only read once a tensor with inline
- * sizes passed.
+ * Check the layout guess against the tensor: dtype must be a ScalarType,
+ * device_opt_'s engaged flag a bool and, until a tensor passed, numel_ the
+ * product of sizes. Sizes behind a pointer (more than 5 dims) are only read
+ * once a tensor with inline sizes passed.
  */
 static int tensor_info(const void *impl, struct tensor_info *ti)
 {
@@ -213,15 +213,17 @@ static int tensor_info(const void *impl, struct tensor_info *ti)
 		strides = sizes + dim;
 	}
 
-	for (int i = 0; i < dim; i++) {
-		if (sizes[i] < 0)
+	if (!__atomic_load_n(&torch_layout_seen, __ATOMIC_RELAXED)) {
+		for (int i = 0; i < dim; i++) {
+			if (sizes[i] < 0)
+				return TI_BAD;
+			numel *= sizes[i];
+		}
+		if (numel != *(const u64 *)(impl + TI_NUMEL))
 			return TI_BAD;
-		numel *= sizes[i];
+		if (dim > 0)
+			__atomic_store_n(&torch_layout_seen, true, __ATOMIC_RELAXED);
 	}
-	if (numel != *(const u64 *)(impl + TI_NUMEL))
-		return TI_BAD;
-	if (dim > 0 && !__atomic_load_n(&torch_layout_seen, __ATOMIC_RELAXED))
-		__atomic_store_n(&torch_layout_seen, true, __ATOMIC_RELAXED);
 	ti->sizes = sizes;
 	ti->strides = strides;
 	ti->dim = dim;
