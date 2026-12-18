@@ -496,6 +496,22 @@ drop:
 	return 0;
 }
 
+/* TensorImpl fields tensor_info() reads, from dim to the policy bits, of the first tensor inputs */
+static void prefetch_inputs(const struct ivalue *inputs, size_t cnt)
+{
+	if (bad_ptr(inputs))
+		return;
+	for (size_t i = 0; i < cnt && i < 8; i++) {
+		const void *impl = inputs[i].ptr;
+
+		if (inputs[i].tag != IV_TAG_TENSOR || bad_ptr(impl))
+			continue;
+		__builtin_prefetch(impl + TI_DIM);
+		__builtin_prefetch(impl + TI_DIM + 64);
+		__builtin_prefetch(impl + TI_POLICY_BITS);
+	}
+}
+
 /* ==================== Collectives metadata ====================
  *
  * PyTorch wraps each collective in a record_param_comms op, with the
@@ -822,6 +838,14 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 		return ret_slot;
 	}
 
+	const struct ivalue *inputs = NULL;
+	size_t cnt = 0;
+	if (torch_inputs) {
+		inputs = *(const struct ivalue **)(record_fn + RF_OFF_INPUTS);
+		cnt = *(const size_t *)(record_fn + RF_OFF_INPUTS + 8);
+		prefetch_inputs(inputs, cnt);
+	}
+
 	u64 ts = ktime_now_ns();
 	u32 tid = inj_gettid();
 	const char *name = rf_name(record_fn);
@@ -840,13 +864,6 @@ static void *rf_start_cb(void *ret_slot, const void *record_fn)
 		ev.what = WPYTORCH_ENTRY_SEQ;
 		ev.seq_nr = seq;
 		ev.rf_tid = fwd_tid ? -(s16)fwd_tid : (s16)*(const u64 *)(record_fn + RF_OFF_THREAD_ID);
-	}
-
-	const struct ivalue *inputs = NULL;
-	size_t cnt = 0;
-	if (torch_inputs) {
-		inputs = *(const struct ivalue **)(record_fn + RF_OFF_INPUTS);
-		cnt = *(const size_t *)(record_fn + RF_OFF_INPUTS + 8);
 	}
 
 	bool comms = torch_comms && name_len == sizeof(torch_comms_op) - 1 && memcmp(name, torch_comms_op, name_len) == 0;
