@@ -56,13 +56,46 @@ static inline uint64_t timespec_to_ns(struct timespec *ts)
 	return ts->tv_sec * 1000000000ULL + ts->tv_nsec;
 }
 
-static inline u64 ktime_now_ns()
+struct inj_clock {
+	u64 seq;
+	u64 cyc0;
+	u64 ns0;
+	u64 mult;
+	u64 max_delta;
+};
+
+extern struct inj_clock inj_clock;
+
+void inj_clock_init(void);
+u64 inj_clock_slow(void);
+
+static inline u64 inj_cycles(void)
 {
-	struct timespec t;
+#if defined(__x86_64__)
+	return __builtin_ia32_rdtsc();
+#else
+	return 0;
+#endif
+}
 
-	clock_gettime(CLOCK_MONOTONIC, &t);
+/*
+ * CLOCK_MONOTONIC extrapolated with the CPU cycle counter from an anchor that
+ * inj_clock_slow() refreshes from clock_gettime() every few ms.
+ */
+static inline u64 ktime_now_ns(void)
+{
+	u64 seq, cyc0, ns0, mult, max_delta, delta;
 
-	return timespec_to_ns(&t);
+	seq = __atomic_load_n(&inj_clock.seq, __ATOMIC_ACQUIRE);
+	cyc0 = __atomic_load_n(&inj_clock.cyc0, __ATOMIC_RELAXED);
+	ns0 = __atomic_load_n(&inj_clock.ns0, __ATOMIC_RELAXED);
+	mult = __atomic_load_n(&inj_clock.mult, __ATOMIC_RELAXED);
+	max_delta = __atomic_load_n(&inj_clock.max_delta, __ATOMIC_RELAXED);
+	delta = inj_cycles() - cyc0;
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if (delta >= max_delta || (seq & 1) || __atomic_load_n(&inj_clock.seq, __ATOMIC_RELAXED) != seq)
+		return inj_clock_slow();
+	return ns0 + (delta * mult >> 32);
 }
 
 /*

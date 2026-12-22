@@ -818,6 +818,7 @@ static int handle_msg(struct inj_msg *msg, int *fds, int fd_cnt)
 		vlog("Log setup completed successfully! wprof PID is %d. wprofinj TID %d PID %d REAL PID %d\n",
 		     setup_ctx->parent_pid, gettid(), getpid(), setup_ctx->tracee_pid);
 
+		inj_clock_init();
 		zclose(run_ctx_memfd);
 		break;
 	}
