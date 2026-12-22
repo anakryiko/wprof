@@ -1377,6 +1377,7 @@ void libwprofinj_init()
 		elog("Failed to register atfork handler; forked children may corrupt the capture\n");
 }
 
+__attribute__((visibility("default")))
 struct inj_setup_ctx *LIBWPROFINJ_SETUP_SYM(struct inj_setup_ctx *ctx)
 {
 	/*
