@@ -73,13 +73,18 @@ static inline u64 inj_cycles(void)
 {
 #if defined(__x86_64__)
 	return __builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+	u64 cyc;
+
+	asm volatile("mrs %0, cntvct_el0" : "=r"(cyc));
+	return cyc;
 #else
 	return 0;
 #endif
 }
 
 /*
- * CLOCK_MONOTONIC extrapolated with the CPU cycle counter from an anchor that
+ * CLOCK_MONOTONIC extrapolated with the TSC or CNTVCT counter from an anchor that
  * inj_clock_slow() refreshes from clock_gettime() every few ms.
  */
 static inline u64 ktime_now_ns(void)
