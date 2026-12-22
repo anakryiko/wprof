@@ -814,7 +814,6 @@ static void torch_write_ext(struct wpytorch_event *ev, const char *name, size_t 
 	ev->what = WPYTORCH_ENTRY_EXT;
 	put_event(rec, ev, name, name_len);
 	sz = (void *)x - rec + wpytorch_wire_ext_sz(x);
-	memset(p, 0, rec + sz - (void *)p);
 	chunker_trim(&torch_chunker, max_sz - sz);
 }
 
