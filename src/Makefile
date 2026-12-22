@@ -244,7 +244,7 @@ WPROFINJ_SRCS := inj_lib.c inj_strpool.c inj_hashmap.c inj_cupti.c inj_pytrace.c
 WPROFINJ_HDRS := inj_common.h inj.h inj_strpool.h wprof_cupti.h pytrace_data.h pytorch_data.h
 WPROFINJ_OBJS := $(patsubst %.c,$(OUTPUT)/%.o,$(WPROFINJ_SRCS))
 
-$(WPROFINJ_OBJS): ALL_CFLAGS += -fPIC
+$(WPROFINJ_OBJS): ALL_CFLAGS += -fPIC -fvisibility=hidden
 $(WPROFINJ_OBJS): INCLUDES += -I../libbpf/src
 
 # Build user space object files
