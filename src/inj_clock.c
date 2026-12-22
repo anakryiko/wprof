@@ -8,6 +8,8 @@
 
 #if defined(__x86_64__)
 #define INJ_CLOCKSOURCE "tsc"
+#elif defined(__aarch64__)
+#define INJ_CLOCKSOURCE "arch_sys_counter"
 #endif
 
 #define CLOCK_MIN_BASE_NS	1000000ULL	/* 1ms */
@@ -28,6 +30,11 @@ static inline u64 inj_cycles_ordered(void)
 #if defined(__x86_64__)
 	__builtin_ia32_lfence();
 	return __builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+	u64 cyc;
+
+	asm volatile("isb; mrs %0, cntvct_el0" : "=r"(cyc) :: "memory");
+	return cyc;
 #else
 	return 0;
 #endif
@@ -70,7 +77,7 @@ void inj_clock_init(void)
 		base_ns = mid_ns = ns;
 	}
 #endif
-	vlog("Timestamps from %s\n", clock_enabled ? "CPU cycle counter" : "clock_gettime()");
+	vlog("Timestamps from %s\n", clock_enabled ? "hardware counter" : "clock_gettime()");
 }
 
 static void clock_publish(u64 cyc, u64 ns, u64 mult, u64 max_delta)
